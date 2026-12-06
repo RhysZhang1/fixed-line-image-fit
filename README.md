@@ -52,6 +52,9 @@ uv sync
 # 递归扫描子文件夹，并同时等比导出每张图的原生高分辨率成品
 .venv/bin/python src/cli.py fit /path/to/photos -r --export-native --preset balanced
 
+# 画完图后同时在同一输出目录生成绘图过程视频 replay.mp4（默认不生成，可配 --video-frames / --video-fps）
+.venv/bin/python src/cli.py fit example/流萤.jpg --video
+
 # 手动指定部分或全部参数，并输出目标长边 4096px
 .venv/bin/python src/cli.py fit example/芙宁娜.jpg --width 1.6 --alpha 0.04 --export-long-edge 4096
 ```
@@ -66,11 +69,6 @@ uv sync
 .venv/bin/python src/cli.py export-hires outputs/runs/胡桃/001/lines.json --ref-image example/胡桃.png --out-png outputs/runs/胡桃/001/result_8k.png
 # 或按倍率放大
 .venv/bin/python src/cli.py export-hires outputs/runs/流萤/001/lines.json --scale 2.0 --out-png outputs/runs/流萤/001/result_2x.png
-```
-
-### 5. 可选离线绘图过程回放（默认不生成视频）
-```bash
-.venv/bin/python src/cli.py replay outputs/runs/流萤/001/lines.json --out-mp4 outputs/runs/流萤/001/replay.mp4
 ```
 
 ---

@@ -193,6 +193,25 @@ def _fit_single_image(img_path: str, out_dir: str, args) -> dict:
             f"render={info['render_seconds']:.2f}s | save_png={info['save_seconds']:.2f}s"
         )
 
+    if args.video:
+        t_v0 = time.perf_counter()
+        json_path = os.path.join(out_dir, "lines.json")
+        mp4_path = os.path.join(out_dir, "replay.mp4")
+        render_replay_mp4(
+            json_path=json_path,
+            mp4_path=mp4_path,
+            num_frames=args.video_frames,
+            fps=args.video_fps,
+        )
+        dt_v = time.perf_counter() - t_v0
+        exports["video"] = {
+            "path": mp4_path,
+            "num_frames": int(args.video_frames),
+            "fps": int(args.video_fps),
+            "seconds": round(dt_v, 3),
+        }
+        print(f"[Video] Saved {mp4_path} ({args.video_frames} frames @ {args.video_fps}fps, {dt_v:.2f}s)")
+
     item = {
         "status": "ok",
         "input": img_path,
@@ -373,6 +392,20 @@ def cmd_compare(args):
         out_dir=out_dir,
         verify_init_canvas=True,
     )
+    if args.video:
+        for rec in recipes:
+            t_v0 = time.perf_counter()
+            rec_dir = os.path.join(out_dir, rec.name)
+            json_path = os.path.join(rec_dir, "lines.json")
+            mp4_path = os.path.join(rec_dir, "replay.mp4")
+            render_replay_mp4(
+                json_path=json_path,
+                mp4_path=mp4_path,
+                num_frames=args.video_frames,
+                fps=args.video_fps,
+            )
+            dt_v = time.perf_counter() - t_v0
+            print(f"[Video] Saved {mp4_path} ({args.video_frames} frames @ {args.video_fps}fps, {dt_v:.2f}s)")
 
 
 def cmd_export_hires(args):
@@ -395,15 +428,24 @@ def cmd_export_hires(args):
     )
 
 
-def cmd_replay(args):
-    out_mp4 = resolve_unique_file(args.out_mp4, overwrite=args.overwrite)
-    render_replay_mp4(
-        json_path=args.lines_json,
-        mp4_path=out_mp4,
-        num_frames=args.num_frames,
-        fps=args.fps,
+def _add_video_args(subparser: argparse.ArgumentParser):
+    subparser.add_argument(
+        "--video",
+        action="store_true",
+        help="After fitting, render drawing progression video replay.mp4 in the same output folder (off by default)",
     )
-    print(f"[Replay] Saved offline progression video to {out_mp4}")
+    subparser.add_argument(
+        "--video-frames",
+        type=int,
+        default=120,
+        help="Number of frames for --video (default 120)",
+    )
+    subparser.add_argument(
+        "--video-fps",
+        type=int,
+        default=30,
+        help="FPS for --video (default 30)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -432,6 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fit.add_argument("--export-long-edge", type=int, default=None, help="Also striped-render target long-edge PNG+JSON")
     p_fit.add_argument("--strip-h", type=int, default=512, help="Strip height for high-res striped render")
     p_fit.add_argument("--overwrite", action="store_true", help="Overwrite existing output folder instead of auto-numbering")
+    _add_video_args(p_fit)
     p_fit.set_defaults(func=cmd_fit)
 
     p_cmp = sub.add_parser("compare", help="Run multi-recipe comparison grid on one image")
@@ -448,6 +491,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--alpha", type=float, default=0.04)
     p_cmp.add_argument("--num-lines", type=int, default=20000)
     p_cmp.add_argument("--overwrite", action="store_true", help="Overwrite existing output folder instead of auto-numbering")
+    _add_video_args(p_cmp)
     p_cmp.set_defaults(func=cmd_compare)
 
     p_exp = sub.add_parser("export-hires", help="Losslessly render saved lines.json at higher resolution")
@@ -461,14 +505,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--strip-h", type=int, default=512, help="Strip height (default 512)")
     p_exp.add_argument("--overwrite", action="store_true", help="Overwrite existing output file instead of auto-numbering")
     p_exp.set_defaults(func=cmd_export_hires)
-
-    p_rep = sub.add_parser("replay", help="Offline optional drawing replay MP4 from lines.json")
-    p_rep.add_argument("lines_json", help="Input lines.json path")
-    p_rep.add_argument("--out-mp4", required=True, help="Output MP4 path")
-    p_rep.add_argument("--num-frames", type=int, default=120)
-    p_rep.add_argument("--fps", type=int, default=30)
-    p_rep.add_argument("--overwrite", action="store_true", help="Overwrite existing MP4 instead of auto-numbering")
-    p_rep.set_defaults(func=cmd_replay)
 
     return parser
 

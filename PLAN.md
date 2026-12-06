@@ -70,7 +70,7 @@
 - **原生 8K（`胡桃.png` `7087×4134`）实测**：
   - `512px -> 8K`：`N=21,008`，工作分辨率拟合 `11.70s`，8K 纯硬切 GPU 条带渲染仅 **0.51s**（PNG 编码写盘 `7.88s`），矢量等比缩放线宽 `22.13px`，对比 `512px` 双三次放大清晰无模糊且无条带接缝。
   - `1536px -> 8K`：`N=26,000`，`1536×896` 拟合 `66.82s`（含 `dinov3_focus` 峰值显存 `1364.4 MB`，8 GB 显卡余量充足），8K GPU 渲染 **0.62s**（PNG 保存 `6.73s`），线宽精细度翻倍（`11.07px`）。
-- **统一 CLI 入口（[src/cli.py](src/cli.py)）**：提供 `fit`（支持单图与文件夹批量顺序处理、`--recursive`、`--fail-fast`、`--export-native` / `--export-long-edge`）、`compare`、`export-hires`、`replay`（显式按需离线从 `lines.json` 生成 MP4）及 `list-plugins` 五个子命令。
+- **统一 CLI 入口（[src/cli.py](src/cli.py)）**：提供 `fit`（支持单图与文件夹批量顺序处理、`--recursive`、`--fail-fast`、`--export-native` / `--export-long-edge`、`--video` 可选生成同目录过程回放视频）、`compare`（同样支持 `--video`）、`export-hires` 与 `list-plugins` 四个子命令。
 
 ---
 
@@ -85,4 +85,5 @@
     - `lines.json`：完整有序线条参数 `[rho, theta, R, G, B]` 及画布尺寸/线宽/不透明度/指标/耗时元数据
     - `weight_map.png`：视觉焦点权重热力图（非均匀权重时保存）
     - `summary.json`：文件夹批量运行汇总（含各图指标、耗时及成功/失败状态）
+    - `replay.mp4`：绘图过程回放视频（仅在传入 `--video` 时于同目录生成，默认不生成）
     - `compare.png`：多配方横向消融对比图
