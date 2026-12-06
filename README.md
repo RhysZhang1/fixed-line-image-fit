@@ -41,13 +41,16 @@ uv sync
 .venv/bin/python src/cli.py list-plugins
 ```
 
-### 2. 单图拟合（全自动选参 + 结构化输出）
+### 2. 单图或文件夹批量拟合（全自动选参 + 结构化输出）
 ```bash
 # 全自动选参、早停并导出 result.png / lines.json / weight_map.png
 .venv/bin/python src/cli.py fit example/流萤.jpg
 
-# 同时等比条带导出原图原生分辨率 result_native.png & lines_native.json
-.venv/bin/python src/cli.py fit example/胡桃.png --export-native --preset balanced
+# 批量依次处理文件夹内每张照片（自动输出到 outputs/batch/<文件夹名>/001/<序号_图名>/ 与 summary.json）
+.venv/bin/python src/cli.py fit example/
+
+# 递归扫描子文件夹，并同时等比导出每张图的原生高分辨率成品
+.venv/bin/python src/cli.py fit /path/to/photos -r --export-native --preset balanced
 
 # 手动指定部分或全部参数，并输出目标长边 4096px
 .venv/bin/python src/cli.py fit example/芙宁娜.jpg --width 1.6 --alpha 0.04 --export-long-edge 4096

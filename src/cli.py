@@ -1,11 +1,15 @@
 import argparse
+import gc
+import json
 import os
 import sys
+import time
 
 os.environ.setdefault("CUPY_CACHE_DIR", "/tmp/cupy_cache")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PIL import Image
+import torch
 
 import engine.plugins  # noqa: F401 - ensure all built-in plugins register
 from engine.ablation import run_ablation
@@ -81,19 +85,40 @@ def cmd_list_plugins(_args):
         print(f"  {slot_name:<16}: {', '.join(sorted(reg.keys()))}")
 
 
-def cmd_fit(args):
-    stem = os.path.splitext(os.path.basename(args.image))[0]
-    if args.out_dir is None:
-        base = os.path.join("outputs", "runs", stem)
-        out_dir = os.path.join(base, "001") if args.overwrite else allocate_numbered_dir(base)
-    else:
-        out_dir = resolve_unique_dir(args.out_dir, overwrite=args.overwrite)
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def discover_images(input_dir: str, recursive: bool = False) -> list[str]:
+    """Find non-hidden image files under input_dir sorted deterministically."""
+    found: list[str] = []
+    if not recursive:
+        for name in sorted(os.listdir(input_dir)):
+            if name.startswith("."):
+                continue
+            full = os.path.join(input_dir, name)
+            if os.path.isfile(full) and os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS:
+                found.append(full)
+        return found
+
+    for root, dirnames, filenames in os.walk(input_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            if os.path.splitext(name)[1].lower() in IMAGE_EXTENSIONS:
+                found.append(os.path.join(root, name))
+    found.sort(key=lambda p: os.path.relpath(p, input_dir))
+    return found
+
+
+def _fit_single_image(img_path: str, out_dir: str, args) -> dict:
+    stem = os.path.splitext(os.path.basename(img_path))[0]
     bg_rgb = _parse_bg(args.bg)
 
-    with Image.open(args.image) as im:
+    with Image.open(img_path) as im:
         orig_w, orig_h = im.size
 
-    target = load_image_long_edge(args.image, long_edge=args.work_size, device="cuda")
+    target = load_image_long_edge(img_path, long_edge=args.work_size, device="cuda")
     work_h, work_w, _ = target.shape
 
     recipe = Recipe(
@@ -110,7 +135,7 @@ def cmd_fit(args):
         refiners=_get_preset_refiners(args.preset),
     )
 
-    print(f"=== Fitting {args.image} (orig={orig_w}x{orig_h}, work={work_w}x{work_h}, preset={args.preset}) ===")
+    print(f"=== Fitting {img_path} (orig={orig_w}x{orig_h}, work={work_w}x{work_h}, preset={args.preset}) ===")
     res = run_recipe(target, recipe, out_dir=out_dir)
     fm = res["final_metrics"]
     st = res["stage_times"]
@@ -120,6 +145,7 @@ def cmd_fit(args):
         f"Total={st['total']:.2f}s"
     )
 
+    exports: dict = {}
     if args.export_native:
         info = export_hires_from_lines(
             lines=res["lines"],
@@ -134,6 +160,7 @@ def cmd_fit(args):
             out_json_path=os.path.join(out_dir, "lines_native.json"),
             strip_h=args.strip_h,
         )
+        exports["native"] = info
         print(
             f"[Export:native] {info['dst_w']}x{info['dst_h']} | scaled_w={info['dst_line_width']:.3f} | "
             f"render={info['render_seconds']:.2f}s | save_png={info['save_seconds']:.2f}s"
@@ -160,10 +187,120 @@ def cmd_fit(args):
             out_json_path=os.path.join(out_dir, f"lines_{edge}px.json"),
             strip_h=args.strip_h,
         )
+        exports[f"{edge}px"] = info
         print(
             f"[Export:{edge}px] {info['dst_w']}x{info['dst_h']} | scaled_w={info['dst_line_width']:.3f} | "
             f"render={info['render_seconds']:.2f}s | save_png={info['save_seconds']:.2f}s"
         )
+
+    item = {
+        "status": "ok",
+        "input": img_path,
+        "out_dir": out_dir,
+        "orig_size": [orig_w, orig_h],
+        "work_size": [work_w, work_h],
+        "width": float(res["width"]),
+        "alpha": float(res["alpha"]),
+        "num_lines": int(res["num_lines"]),
+        "metrics": fm,
+        "stage_times": st,
+    }
+    if exports:
+        item["exports"] = exports
+    return item
+
+
+def cmd_fit(args):
+    if not os.path.exists(args.image):
+        print(f"[Error] Input path not found: {args.image}", file=sys.stderr)
+        sys.exit(1)
+
+    if os.path.isdir(args.image):
+        images = discover_images(args.image, recursive=args.recursive)
+        if not images:
+            print(f"[Error] No supported image files found under: {args.image}", file=sys.stderr)
+            sys.exit(1)
+
+        if args.out_dir is None:
+            folder_name = os.path.basename(os.path.normpath(os.path.abspath(args.image)))
+            base = os.path.join("outputs", "batch", folder_name)
+            batch_dir = os.path.join(base, "001") if args.overwrite else allocate_numbered_dir(base)
+        else:
+            batch_dir = resolve_unique_dir(args.out_dir, overwrite=args.overwrite)
+        os.makedirs(batch_dir, exist_ok=True)
+
+        print(f"=== Batch Fit: {len(images)} images from {args.image} -> {batch_dir} ===")
+        digits = max(3, len(str(len(images))))
+        t_batch0 = time.perf_counter()
+        items: list[dict] = []
+        succeeded = 0
+        failed = 0
+
+        for idx, img_path in enumerate(images, start=1):
+            stem = os.path.splitext(os.path.basename(img_path))[0]
+            item_out_dir = os.path.join(batch_dir, f"{idx:0{digits}d}_{stem}")
+            print(f"\n[{idx}/{len(images)}] {img_path} -> {item_out_dir}")
+            try:
+                rec_item = _fit_single_image(img_path, item_out_dir, args)
+                items.append(rec_item)
+                succeeded += 1
+            except Exception as exc:
+                if args.fail_fast:
+                    raise
+                print(f"[Error] Failed on {img_path}: {exc}", file=sys.stderr)
+                items.append(
+                    {
+                        "status": "failed",
+                        "input": img_path,
+                        "out_dir": item_out_dir,
+                        "error": str(exc),
+                    }
+                )
+                failed += 1
+            finally:
+                gc.collect()
+                torch.cuda.empty_cache()
+
+        elapsed = time.perf_counter() - t_batch0
+        summary = {
+            "input_dir": args.image,
+            "batch_dir": batch_dir,
+            "recursive": bool(args.recursive),
+            "total": len(images),
+            "succeeded": succeeded,
+            "failed": failed,
+            "elapsed_seconds": round(elapsed, 3),
+            "items": items,
+        }
+        summary_path = os.path.join(batch_dir, "summary.json")
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+
+        print(
+            f"\n=== Batch Summary ({succeeded}/{len(images)} succeeded, {failed} failed, {elapsed:.2f}s) ==="
+        )
+        print(f"Summary JSON: {summary_path}")
+        for it in items:
+            if it["status"] == "ok":
+                m = it["metrics"]
+                print(
+                    f"  [OK]   {os.path.basename(it['input']):<20} -> {it['out_dir']} | "
+                    f"N={it['num_lines']} | PSNR={m['psnr']:.2f} | SSIM={m['ssim']:.4f} | "
+                    f"{it['stage_times']['total']:.2f}s"
+                )
+            else:
+                print(f"  [FAIL] {os.path.basename(it['input']):<20} -> {it['error']}")
+        if failed > 0:
+            sys.exit(1)
+        return
+
+    stem = os.path.splitext(os.path.basename(args.image))[0]
+    if args.out_dir is None:
+        base = os.path.join("outputs", "runs", stem)
+        out_dir = os.path.join(base, "001") if args.overwrite else allocate_numbered_dir(base)
+    else:
+        out_dir = resolve_unique_dir(args.out_dir, overwrite=args.overwrite)
+    _fit_single_image(args.image, out_dir, args)
 
 
 def _build_compare_recipe(tag: str, width: float, alpha: float, num_lines: int) -> Recipe:
@@ -276,9 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_list = sub.add_parser("list-plugins", help="List all registered 6-slot plugins")
     p_list.set_defaults(func=cmd_list_plugins)
 
-    p_fit = sub.add_parser("fit", help="Fit an image into ordered straight lines")
-    p_fit.add_argument("image", help="Input image path")
-    p_fit.add_argument("--out-dir", default=None, help="Output folder (default outputs/runs/<stem>)")
+    p_fit = sub.add_parser("fit", help="Fit an image or all images in a folder into ordered straight lines")
+    p_fit.add_argument("image", help="Input image file or folder containing images")
+    p_fit.add_argument("--out-dir", default=None, help="Output folder (default outputs/runs/<stem> or outputs/batch/<folder>)")
+    p_fit.add_argument("-r", "--recursive", action="store_true", help="Recursively scan subfolders when input is a directory")
+    p_fit.add_argument("--fail-fast", action="store_true", help="Stop batch processing immediately on first image error")
     p_fit.add_argument("--work-size", type=int, default=512, help="Working long-edge resolution (default 512)")
     p_fit.add_argument("--width", type=float, default=None, help="Fixed line width in work-size pixels (omit for auto)")
     p_fit.add_argument("--alpha", type=float, default=None, help="Fixed line opacity in (0,1] (omit for auto)")
