@@ -100,7 +100,7 @@ extern "C" __global__ void hard_render_kernel(
         if (in_bounds) {
             for (int a_i = 0; a_i < na; ++a_i) {
                 int k = s_active[a_i];
-                float s = x * s_cos[k] + y * s_sin[k] - s_rho[k];
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
                 if (fabsf(s) <= hw) {
                     float oma = 1.0f - alpha;
                     cr = oma * cr + alpha * s_r[k];
@@ -212,7 +212,7 @@ extern "C" __global__ void soft_render_forward_kernel(
         if (in_bounds) {
             for (int a_i = 0; a_i < na; ++a_i) {
                 int k = s_active[a_i];
-                float s = x * s_cos[k] + y * s_sin[k] - s_rho[k];
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
                 float d = sqrtf(s * s + 1e-8f);
                 float z = (hw - d) * inv_tau;
                 float m = stable_sigmoid(z);
@@ -346,7 +346,7 @@ extern "C" __global__ void soft_render_backward_kernel(
                 if (j_end > na) j_end = na;
                 for (int j = j_start; j < j_end; ++j) {
                     int k = s_active[j];
-                    float s = x * s_cos[k] + y * s_sin[k] - s_rho[k];
+                    float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
                     float d = sqrtf(s * s + 1e-8f);
                     float z = (hw - d) * inv_tau;
                     float m = stable_sigmoid(z);
@@ -376,7 +376,7 @@ extern "C" __global__ void soft_render_backward_kernel(
                     lg[j] = cg;
                     lb[j] = cb;
                     int k = s_active[j_start + j];
-                    float s = x * s_cos[k] + y * s_sin[k] - s_rho[k];
+                    float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
                     float d = sqrtf(s * s + 1e-8f);
                     float z = (hw - d) * inv_tau;
                     float m = stable_sigmoid(z);
@@ -459,18 +459,19 @@ extern "C" __global__ void soft_render_backward_kernel(
 
 _CHUNK_SIZE = 256
 _MOD = None
+_HARD_MOD = None
 
 
 def _get_kernels():
-    global _MOD
+    global _MOD, _HARD_MOD
     if _MOD is None:
+        _HARD_MOD = cp.RawModule(code=_CUDA_SRC)
+        _HARD_MOD.get_function("hard_render_kernel")
         _MOD = cp.RawModule(code=_CUDA_SRC, options=("--use_fast_math",))
-        # Trigger compile check once
-        _MOD.get_function("hard_render_kernel")
         _MOD.get_function("soft_render_forward_kernel")
         _MOD.get_function("soft_render_backward_kernel")
     return (
-        _MOD.get_function("hard_render_kernel"),
+        _HARD_MOD.get_function("hard_render_kernel"),
         _MOD.get_function("soft_render_forward_kernel"),
         _MOD.get_function("soft_render_backward_kernel"),
     )

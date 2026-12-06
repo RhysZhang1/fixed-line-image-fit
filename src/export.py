@@ -128,6 +128,52 @@ def evaluate_hard_metrics(
     }
 
 
+@torch.no_grad()
+def evaluate_metrics_with_weight(
+    target_hwc: torch.Tensor,
+    init_canvas: torch.Tensor,
+    lines: torch.Tensor,
+    width: float,
+    alpha: float,
+    weight_map: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict]:
+    """Compute both full-image and focus-weighted strict hard-render metrics."""
+    hard_img, metrics = evaluate_hard_metrics(target_hwc, init_canvas, lines, width=width, alpha=alpha)
+    if weight_map is None:
+        metrics["focus_psnr"] = metrics["psnr"]
+        metrics["focus_l1"] = metrics["l1"]
+        metrics["focus_edge_l1"] = metrics["edge_l1"]
+        return hard_img, metrics
+
+    wn = (weight_map / torch.clamp(weight_map.mean(), min=1e-6)).unsqueeze(-1)  # (H, W, 1)
+    diff = hard_img - target_hwc
+    f_mse = float(((diff * diff) * wn).mean().item())
+    f_psnr = -10.0 * math.log10(max(f_mse, 1e-12))
+    f_l1 = float((diff.abs() * wn).mean().item())
+
+    p = hard_img.permute(2, 0, 1).unsqueeze(0)
+    t = target_hwc.permute(2, 0, 1).unsqueeze(0)
+    kx = torch.tensor(
+        [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+        device=p.device,
+        dtype=p.dtype,
+    ).view(1, 1, 3, 3).expand(3, 1, 3, 3) / 4.0
+    ky = torch.tensor(
+        [[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]],
+        device=p.device,
+        dtype=p.dtype,
+    ).view(1, 1, 3, 3).expand(3, 1, 3, 3) / 4.0
+    pgx, pgy = F.conv2d(p, kx, padding=1, groups=3), F.conv2d(p, ky, padding=1, groups=3)
+    tgx, tgy = F.conv2d(t, kx, padding=1, groups=3), F.conv2d(t, ky, padding=1, groups=3)
+    w_nchw = wn.permute(2, 0, 1).unsqueeze(0)
+    f_edge_l1 = float((((pgx - tgx).abs() + (pgy - tgy).abs()) * w_nchw).mean().item())
+
+    metrics["focus_psnr"] = f_psnr
+    metrics["focus_l1"] = f_l1
+    metrics["focus_edge_l1"] = f_edge_l1
+    return hard_img, metrics
+
+
 def tensor_to_pil(img_hwc: torch.Tensor) -> Image.Image:
     arr = (torch.clamp(img_hwc, 0.0, 1.0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
     return Image.fromarray(arr, mode="RGB")
