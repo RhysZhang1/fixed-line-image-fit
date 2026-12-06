@@ -455,6 +455,317 @@ extern "C" __global__ void soft_render_backward_kernel(
         grad_init_canvas[pix_off + 2] = gb;
     }
 }
+
+extern "C" __global__ void hard_color_backward_kernel(
+    const float* __restrict__ geom,            // (N, 2): rho, theta
+    const float* __restrict__ grad_out,        // (H, W, 3)
+    float* __restrict__ grad_init_canvas,      // (H, W, 3)
+    float* __restrict__ grad_rgb,              // (N, 3) zero-initialized
+    int H,
+    int W,
+    int N,
+    int num_chunks,
+    float width,
+    float alpha
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int ix = blockIdx.x * 16 + tx;
+    int iy = blockIdx.y * 16 + ty;
+    bool in_bounds = (ix < W) && (iy < H);
+
+    float x = ((float)ix + 0.5f) - 0.5f * (float)W;
+    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+
+    float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
+    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float hw = 0.5f * width;
+    float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
+
+    int pix_off = (iy * W + ix) * 3;
+    float gr = 0.0f, gg = 0.0f, gb = 0.0f;
+    if (in_bounds) {
+        gr = grad_out[pix_off + 0];
+        gg = grad_out[pix_off + 1];
+        gb = grad_out[pix_off + 2];
+    }
+
+    __shared__ float s_rho[CHUNK_SIZE];
+    __shared__ float s_cos[CHUNK_SIZE];
+    __shared__ float s_sin[CHUNK_SIZE];
+    __shared__ int s_active[CHUNK_SIZE];
+    __shared__ int s_n_active;
+    __shared__ float s_red[3][256];
+
+    float oma = 1.0f - alpha;
+
+    for (int chunk_idx = num_chunks - 1; chunk_idx >= 0; --chunk_idx) {
+        int start = chunk_idx * CHUNK_SIZE;
+        int count = N - start;
+        if (count > CHUNK_SIZE) count = CHUNK_SIZE;
+
+        if (tid < count) {
+            int gidx = (start + tid) * 2;
+            float rho = geom[gidx + 0];
+            float th  = geom[gidx + 1];
+            s_rho[tid] = rho;
+            s_cos[tid] = cosf(th);
+            s_sin[tid] = sinf(th);
+        }
+        if (tid == 0) s_n_active = 0;
+        __syncthreads();
+
+        if (tid == 0) {
+            int na = 0;
+            for (int k = 0; k < count; ++k) {
+                float dist_c = fabsf(cx * s_cos[k] + cy * s_sin[k] - s_rho[k]);
+                if (dist_c <= tile_cull) {
+                    s_active[na++] = k;
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+
+        int na = s_n_active;
+        for (int a_i = na - 1; a_i >= 0; --a_i) {
+            int k = s_active[a_i];
+            float g_lr = 0.0f, g_lg = 0.0f, g_lb = 0.0f;
+            if (in_bounds) {
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
+                if (fabsf(s) <= hw) {
+                    g_lr = alpha * gr;
+                    g_lg = alpha * gg;
+                    g_lb = alpha * gb;
+                    gr *= oma;
+                    gg *= oma;
+                    gb *= oma;
+                }
+            }
+
+            s_red[0][tid] = g_lr;
+            s_red[1][tid] = g_lg;
+            s_red[2][tid] = g_lb;
+            __syncthreads();
+
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_red[0][tid] += s_red[0][tid + stride];
+                    s_red[1][tid] += s_red[1][tid + stride];
+                    s_red[2][tid] += s_red[2][tid + stride];
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                int oidx = (start + k) * 3;
+                atomicAdd(&grad_rgb[oidx + 0], s_red[0][0]);
+                atomicAdd(&grad_rgb[oidx + 1], s_red[1][0]);
+                atomicAdd(&grad_rgb[oidx + 2], s_red[2][0]);
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    if (in_bounds) {
+        grad_init_canvas[pix_off + 0] = gr;
+        grad_init_canvas[pix_off + 1] = gg;
+        grad_init_canvas[pix_off + 2] = gb;
+    }
+}
+
+extern "C" __global__ void count_hard_hits_kernel(
+    const float* __restrict__ lines, // (N, 5)
+    int* __restrict__ total_hits,    // (H, W)
+    int H,
+    int W,
+    int N,
+    float width
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int ix = blockIdx.x * 16 + tx;
+    int iy = blockIdx.y * 16 + ty;
+    bool in_bounds = (ix < W) && (iy < H);
+
+    float x = ((float)ix + 0.5f) - 0.5f * (float)W;
+    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
+    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float hw = 0.5f * width;
+    float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
+
+    int hits = 0;
+
+    __shared__ float s_rho[CHUNK_SIZE];
+    __shared__ float s_cos[CHUNK_SIZE];
+    __shared__ float s_sin[CHUNK_SIZE];
+    __shared__ int s_active[CHUNK_SIZE];
+    __shared__ int s_n_active;
+
+    for (int start = 0; start < N; start += CHUNK_SIZE) {
+        int count = N - start;
+        if (count > CHUNK_SIZE) count = CHUNK_SIZE;
+
+        if (tid < count) {
+            int gidx = (start + tid) * 5;
+            float rho = lines[gidx + 0];
+            float th  = lines[gidx + 1];
+            s_rho[tid] = rho;
+            s_cos[tid] = cosf(th);
+            s_sin[tid] = sinf(th);
+        }
+        if (tid == 0) s_n_active = 0;
+        __syncthreads();
+
+        if (tid == 0) {
+            int na = 0;
+            for (int k = 0; k < count; ++k) {
+                float dist_c = fabsf(cx * s_cos[k] + cy * s_sin[k] - s_rho[k]);
+                if (dist_c <= tile_cull) {
+                    s_active[na++] = k;
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+
+        int na = s_n_active;
+        if (in_bounds) {
+            for (int a_i = 0; a_i < na; ++a_i) {
+                int k = s_active[a_i];
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
+                if (fabsf(s) <= hw) {
+                    hits += 1;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (in_bounds) {
+        total_hits[iy * W + ix] = hits;
+    }
+}
+
+extern "C" __global__ void line_contribution_score_kernel(
+    const float* __restrict__ init_canvas, // (H, W, 3)
+    const float* __restrict__ lines,       // (N, 5)
+    const float* __restrict__ weight_map,  // (H, W)
+    const int* __restrict__ total_hits,    // (H, W)
+    float* __restrict__ scores,            // (N,) zero-initialized
+    int H,
+    int W,
+    int N,
+    float width,
+    float alpha
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int ix = blockIdx.x * 16 + tx;
+    int iy = blockIdx.y * 16 + ty;
+    bool in_bounds = (ix < W) && (iy < H);
+
+    float x = ((float)ix + 0.5f) - 0.5f * (float)W;
+    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
+    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float hw = 0.5f * width;
+    float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
+
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+    float w_pix = 0.0f;
+    int rem_hits = 0;
+    if (in_bounds) {
+        int pix_idx = iy * W + ix;
+        int pix = pix_idx * 3;
+        cr = init_canvas[pix + 0];
+        cg = init_canvas[pix + 1];
+        cb = init_canvas[pix + 2];
+        w_pix = weight_map[pix_idx];
+        rem_hits = total_hits[pix_idx];
+    }
+
+    __shared__ float s_rho[CHUNK_SIZE];
+    __shared__ float s_cos[CHUNK_SIZE];
+    __shared__ float s_sin[CHUNK_SIZE];
+    __shared__ float s_r[CHUNK_SIZE];
+    __shared__ float s_g[CHUNK_SIZE];
+    __shared__ float s_b[CHUNK_SIZE];
+    __shared__ int s_active[CHUNK_SIZE];
+    __shared__ int s_n_active;
+    __shared__ float s_red1[256];
+
+    float oma = 1.0f - alpha;
+
+    for (int start = 0; start < N; start += CHUNK_SIZE) {
+        int count = N - start;
+        if (count > CHUNK_SIZE) count = CHUNK_SIZE;
+
+        if (tid < count) {
+            int gidx = (start + tid) * 5;
+            float rho = lines[gidx + 0];
+            float th  = lines[gidx + 1];
+            s_rho[tid] = rho;
+            s_cos[tid] = cosf(th);
+            s_sin[tid] = sinf(th);
+            s_r[tid]   = lines[gidx + 2];
+            s_g[tid]   = lines[gidx + 3];
+            s_b[tid]   = lines[gidx + 4];
+        }
+        if (tid == 0) s_n_active = 0;
+        __syncthreads();
+
+        if (tid == 0) {
+            int na = 0;
+            for (int k = 0; k < count; ++k) {
+                float dist_c = fabsf(cx * s_cos[k] + cy * s_sin[k] - s_rho[k]);
+                if (dist_c <= tile_cull) {
+                    s_active[na++] = k;
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+
+        int na = s_n_active;
+        for (int a_i = 0; a_i < na; ++a_i) {
+            int k = s_active[a_i];
+            float contrib = 0.0f;
+            if (in_bounds) {
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
+                if (fabsf(s) <= hw) {
+                    rem_hits -= 1;
+                    float T = (rem_hits <= 0) ? 1.0f : powf(oma, (float)rem_hits);
+                    contrib = w_pix * T * alpha * (fabsf(s_r[k] - cr) + fabsf(s_g[k] - cg) + fabsf(s_b[k] - cb));
+                    cr = oma * cr + alpha * s_r[k];
+                    cg = oma * cg + alpha * s_g[k];
+                    cb = oma * cb + alpha * s_b[k];
+                }
+            }
+
+            s_red1[tid] = contrib;
+            __syncthreads();
+
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_red1[tid] += s_red1[tid + stride];
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                atomicAdd(&scores[start + k], s_red1[0]);
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+}
 """
 
 _CHUNK_SIZE = 256
@@ -467,6 +778,9 @@ def _get_kernels():
     if _MOD is None:
         _HARD_MOD = cp.RawModule(code=_CUDA_SRC)
         _HARD_MOD.get_function("hard_render_kernel")
+        _HARD_MOD.get_function("hard_color_backward_kernel")
+        _HARD_MOD.get_function("count_hard_hits_kernel")
+        _HARD_MOD.get_function("line_contribution_score_kernel")
         _MOD = cp.RawModule(code=_CUDA_SRC, options=("--use_fast_math",))
         _MOD.get_function("soft_render_forward_kernel")
         _MOD.get_function("soft_render_backward_kernel")
@@ -474,6 +788,15 @@ def _get_kernels():
         _HARD_MOD.get_function("hard_render_kernel"),
         _MOD.get_function("soft_render_forward_kernel"),
         _MOD.get_function("soft_render_backward_kernel"),
+    )
+
+
+def _get_hard_extra_kernels():
+    _get_kernels()
+    return (
+        _HARD_MOD.get_function("hard_color_backward_kernel"),
+        _HARD_MOD.get_function("count_hard_hits_kernel"),
+        _HARD_MOD.get_function("line_contribution_score_kernel"),
     )
 
 
@@ -629,6 +952,138 @@ def soft_render_lines(
     return SoftLineRenderFn.apply(init_canvas, lines, width, alpha, tau)
 
 
+class HardColorRenderFn(Function):
+    @staticmethod
+    def forward(ctx, init_canvas: torch.Tensor, geom: torch.Tensor, rgb: torch.Tensor, width: float, alpha: float):
+        assert init_canvas.is_cuda and init_canvas.dtype == torch.float32
+        assert geom.is_cuda and geom.dtype == torch.float32
+        assert rgb.is_cuda and rgb.dtype == torch.float32
+        init_canvas = init_canvas.contiguous()
+        geom = geom.contiguous()
+        rgb = rgb.contiguous()
+        H, W, C = init_canvas.shape
+        N = geom.shape[0]
+        assert C == 3 and geom.shape == (N, 2) and rgb.shape == (N, 3)
+        if N == 0:
+            ctx.N = 0
+            return init_canvas.clone()
+
+        lines = torch.cat([geom, rgb], dim=1).contiguous()
+        out = hard_render_lines(init_canvas, lines, width=width, alpha=alpha)
+        ctx.save_for_backward(geom)
+        ctx.params = (H, W, N, (N + _CHUNK_SIZE - 1) // _CHUNK_SIZE, float(width), float(alpha))
+        ctx.N = N
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        if ctx.N == 0:
+            return grad_out.clone(), None, None, None, None
+
+        (geom,) = ctx.saved_tensors
+        H, W, N, num_chunks, width, alpha = ctx.params
+        grad_out = grad_out.contiguous()
+
+        grad_init = torch.empty((H, W, 3), device=geom.device, dtype=torch.float32)
+        grad_rgb = torch.zeros((N, 3), device=geom.device, dtype=torch.float32)
+
+        hc_bwd_k, _, _ = _get_hard_extra_kernels()
+        grid = ((W + 15) // 16, (H + 15) // 16, 1)
+        block = (16, 16, 1)
+        with _ext_stream():
+            hc_bwd_k(
+                grid,
+                block,
+                (
+                    _as_cp(geom),
+                    _as_cp(grad_out),
+                    _as_cp(grad_init),
+                    _as_cp(grad_rgb),
+                    np.int32(H),
+                    np.int32(W),
+                    np.int32(N),
+                    np.int32(num_chunks),
+                    np.float32(width),
+                    np.float32(alpha),
+                ),
+            )
+
+        return (
+            grad_init if ctx.needs_input_grad[0] else None,
+            None,
+            grad_rgb if ctx.needs_input_grad[2] else None,
+            None,
+            None,
+        )
+
+
+def hard_render_colors(
+    init_canvas: torch.Tensor,
+    geom: torch.Tensor,
+    rgb: torch.Tensor,
+    width: float,
+    alpha: float,
+) -> torch.Tensor:
+    """Exact strict hard-cutoff rendering differentiable w.r.t. init_canvas and rgb (zero checkpoints)."""
+    return HardColorRenderFn.apply(init_canvas, geom, rgb, width, alpha)
+
+
+@torch.no_grad()
+def compute_line_contributions(
+    init_canvas: torch.Tensor,
+    lines: torch.Tensor,
+    weight_map: torch.Tensor,
+    width: float,
+    alpha: float,
+) -> torch.Tensor:
+    """Compute exact transmittance-weighted L1 contribution score for each line."""
+    assert init_canvas.is_cuda and lines.is_cuda and weight_map.is_cuda
+    init_canvas = init_canvas.contiguous()
+    lines = lines.contiguous()
+    weight_map = weight_map.contiguous()
+    H, W, C = init_canvas.shape
+    N = lines.shape[0]
+    assert C == 3 and lines.shape == (N, 5) and weight_map.shape == (H, W)
+    if N == 0:
+        return torch.empty(0, device=lines.device, dtype=torch.float32)
+
+    total_hits = torch.empty((H, W), device=lines.device, dtype=torch.int32)
+    scores = torch.zeros(N, device=lines.device, dtype=torch.float32)
+    _, count_k, score_k = _get_hard_extra_kernels()
+    grid = ((W + 15) // 16, (H + 15) // 16, 1)
+    block = (16, 16, 1)
+    with _ext_stream():
+        count_k(
+            grid,
+            block,
+            (
+                _as_cp(lines),
+                _as_cp(total_hits),
+                np.int32(H),
+                np.int32(W),
+                np.int32(N),
+                np.float32(width),
+            ),
+        )
+        score_k(
+            grid,
+            block,
+            (
+                _as_cp(init_canvas),
+                _as_cp(lines),
+                _as_cp(weight_map),
+                _as_cp(total_hits),
+                _as_cp(scores),
+                np.int32(H),
+                np.int32(W),
+                np.int32(N),
+                np.float32(width),
+                np.float32(alpha),
+            ),
+        )
+    return scores
+
+
 def _ref_render(init_canvas: torch.Tensor, lines: torch.Tensor, width: float, alpha: float, tau: float | None):
     H, W, _ = init_canvas.shape
     xs = (torch.arange(W, device=init_canvas.device, dtype=torch.float32) + 0.5) - 0.5 * W
@@ -750,6 +1205,101 @@ def _run_self_tests():
             f"[BENCH 512x350] N={N:5d}: hard={hard_ms:.2f} ms, "
             f"soft_fwd={fwd_ms:.2f} ms, soft_fwd+bwd={tot_ms:.2f} ms"
         )
+
+    # 4. Exact HardColor backward test
+    for N, alpha in [(20, 0.08), (300, 0.08), (300, 0.8)]:
+        init_ref = torch.rand((H, W, 3), device=device, dtype=torch.float32, requires_grad=True)
+        geom = torch.stack([
+            (torch.rand(N, device=device) - 0.5) * 40.0,
+            torch.rand(N, device=device) * math.pi,
+        ], dim=1)
+        rgb_ref = torch.rand((N, 3), device=device, dtype=torch.float32, requires_grad=True)
+        init_cu = init_ref.detach().clone().requires_grad_(True)
+        rgb_cu = rgb_ref.detach().clone().requires_grad_(True)
+
+        target = torch.rand((H, W, 3), device=device, dtype=torch.float32)
+        out_cu = hard_render_colors(init_cu, geom, rgb_cu, width=1.6, alpha=alpha)
+        out_ref = _ref_render(init_ref, torch.cat([geom, rgb_ref], dim=1), width=1.6, alpha=alpha, tau=None)
+        ((out_cu - target) ** 2).mean().backward()
+        ((out_ref - target) ** 2).mean().backward()
+
+        g_init_err = (init_cu.grad - init_ref.grad).abs().max().item()
+        g_rgb_err = (rgb_cu.grad - rgb_ref.grad).abs().max().item()
+        cos_rgb = torch.nn.functional.cosine_similarity(
+            rgb_cu.grad.flatten().unsqueeze(0),
+            rgb_ref.grad.flatten().unsqueeze(0),
+        ).item()
+        print(
+            f"[TEST] HardColor N={N:3d}, alpha={alpha:.2f}: "
+            f"g_init_err={g_init_err:.2e}, g_rgb_err={g_rgb_err:.2e}, cos={cos_rgb:.7f}"
+        )
+        assert g_init_err < 1e-5
+        assert g_rgb_err < 1e-5
+        assert cos_rgb > 0.999999
+
+    # 5. Line contribution score test with non-uniform weight_map
+    lines_c = torch.stack([
+        (torch.rand(20, device=device) - 0.5) * 40.0,
+        torch.rand(20, device=device) * math.pi,
+        torch.rand(20, device=device),
+        torch.rand(20, device=device),
+        torch.rand(20, device=device),
+    ], dim=1)
+    wm_c = torch.rand((H, W), device=device, dtype=torch.float32) * 3.0 + 0.1
+    scores_cu = compute_line_contributions(init0, lines_c, wm_c, width=1.6, alpha=0.08)
+
+    # PyTorch reference for contributions
+    xs = (torch.arange(W, device=device, dtype=torch.float32) + 0.5) - 0.5 * W
+    ys = (torch.arange(H, device=device, dtype=torch.float32) + 0.5) - 0.5 * H
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    masks = [((xx * torch.cos(lines_c[i, 1]) + yy * torch.sin(lines_c[i, 1]) - lines_c[i, 0]).abs() <= 0.8) for i in range(20)]
+    c_cur = init0.clone()
+    scores_ref = torch.zeros(20, device=device, dtype=torch.float32)
+    for i in range(20):
+        m = masks[i]
+        rem = torch.zeros((H, W), device=device, dtype=torch.int32)
+        for j in range(i + 1, 20):
+            rem += masks[j].to(torch.int32)
+        T = (1.0 - 0.08) ** rem.float()
+        rgb_i = lines_c[i, 2:5].view(1, 1, 3)
+        delta_sum = (rgb_i - c_cur).abs().sum(dim=-1)
+        scores_ref[i] = (wm_c * T * 0.08 * delta_sum * m.float()).sum()
+        a = (0.08 * m.float()).unsqueeze(-1)
+        c_cur = (1.0 - a) * c_cur + a * rgb_i
+    contrib_err = (scores_cu - scores_ref).abs().max().item()
+    print(f"[TEST] LineContribution max abs error (N=20): {contrib_err:.2e}")
+    assert contrib_err < 1e-4
+
+    # 6. Benchmark HardColor fwd+bwd & LineContribution on (512, 350), N=20000
+    bg = torch.ones((BH, BW, 3), device=device, dtype=torch.float32)
+    bgeom = torch.stack([
+        (torch.rand(20000, device=device) - 0.5) * 400.0,
+        torch.rand(20000, device=device) * math.pi,
+    ], dim=1)
+    brgb = torch.rand((20000, 3), device=device, dtype=torch.float32, requires_grad=True)
+    bwm = torch.ones((BH, BW), device=device, dtype=torch.float32)
+    # Warmup
+    ohc = hard_render_colors(bg, bgeom, brgb, 1.6, 0.04)
+    ohc.mean().backward()
+    brgb.grad.zero_()
+    _ = compute_line_contributions(bg, torch.cat([bgeom, brgb.detach()], dim=1), bwm, 1.6, 0.04)
+    torch.cuda.synchronize()
+
+    t0 = time.perf_counter()
+    for _ in range(5):
+        ohc = hard_render_colors(bg, bgeom, brgb, 1.6, 0.04)
+        ohc.mean().backward()
+        brgb.grad.zero_()
+    torch.cuda.synchronize()
+    hc_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
+
+    blines_full = torch.cat([bgeom, brgb.detach()], dim=1)
+    t0 = time.perf_counter()
+    for _ in range(5):
+        _ = compute_line_contributions(bg, blines_full, bwm, 1.6, 0.04)
+    torch.cuda.synchronize()
+    ct_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
+    print(f"[BENCH 512x350] N=20000: hard_color_fwd+bwd={hc_ms:.2f} ms, line_contrib={ct_ms:.2f} ms")
 
 
 if __name__ == "__main__":
