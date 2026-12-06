@@ -31,7 +31,9 @@ extern "C" __global__ void hard_render_kernel(
     int W,
     int N,
     float width,
-    float alpha
+    float alpha,
+    int y_offset,
+    int full_H
 ) {
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -41,11 +43,11 @@ extern "C" __global__ void hard_render_kernel(
     bool in_bounds = (ix < W) && (iy < H);
 
     float x = ((float)ix + 0.5f) - 0.5f * (float)W;
-    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float y = ((float)(y_offset + iy) + 0.5f) - 0.5f * (float)full_H;
 
     // Tile center and bounding radius
     float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
-    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float cy = ((float)(y_offset + blockIdx.y * 16) + 8.0f) - 0.5f * (float)full_H;
     float hw = 0.5f * width;
     float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
 
@@ -131,7 +133,9 @@ extern "C" __global__ void soft_render_forward_kernel(
     float width,
     float alpha,
     float tau,
-    int save_ckpts
+    int save_ckpts,
+    int y_offset,
+    int full_H
 ) {
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -141,10 +145,10 @@ extern "C" __global__ void soft_render_forward_kernel(
     bool in_bounds = (ix < W) && (iy < H);
 
     float x = ((float)ix + 0.5f) - 0.5f * (float)W;
-    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float y = ((float)(y_offset + iy) + 0.5f) - 0.5f * (float)full_H;
 
     float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
-    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float cy = ((float)(y_offset + blockIdx.y * 16) + 8.0f) - 0.5f * (float)full_H;
     float hw = 0.5f * width;
     float r_eff = hw + 16.0f * tau;
     float tile_cull = 8.0f * 1.414213562f + 0.5f + r_eff;
@@ -245,7 +249,9 @@ extern "C" __global__ void soft_render_backward_kernel(
     int num_chunks,
     float width,
     float alpha,
-    float tau
+    float tau,
+    int y_offset,
+    int full_H
 ) {
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -255,10 +261,10 @@ extern "C" __global__ void soft_render_backward_kernel(
     bool in_bounds = (ix < W) && (iy < H);
 
     float x = ((float)ix + 0.5f) - 0.5f * (float)W;
-    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float y = ((float)(y_offset + iy) + 0.5f) - 0.5f * (float)full_H;
 
     float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
-    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float cy = ((float)(y_offset + blockIdx.y * 16) + 8.0f) - 0.5f * (float)full_H;
     float hw = 0.5f * width;
     float r_eff = hw + 16.0f * tau;
     float tile_cull = 8.0f * 1.414213562f + 0.5f + r_eff;
@@ -769,6 +775,7 @@ extern "C" __global__ void line_contribution_score_kernel(
 """
 
 _CHUNK_SIZE = 256
+_MAX_CKPT_BYTES = 256 * 1024 * 1024
 _MOD = None
 _HARD_MOD = None
 
@@ -842,9 +849,104 @@ def hard_render_lines(
                 np.int32(N),
                 np.float32(width),
                 np.float32(alpha),
+                np.int32(0),
+                np.int32(H),
             ),
         )
     return out
+
+
+@torch.no_grad()
+def hard_render_lines_striped(
+    lines: torch.Tensor,
+    H: int,
+    W: int,
+    width: float,
+    alpha: float,
+    bg_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    strip_h: int = 512,
+) -> np.ndarray:
+    """Low-VRAM striped strict pure hard-cutoff render directly into a uint8 (H, W, 3) NumPy array."""
+    out_u8 = np.empty((H, W, 3), dtype=np.uint8)
+    lines = lines.contiguous()
+    N = lines.shape[0]
+    if N == 0:
+        bg_u8 = np.clip(np.array(bg_rgb, dtype=np.float32) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        out_u8[:, :] = bg_u8
+        return out_u8
+
+    assert lines.is_cuda and lines.dtype == torch.float32 and lines.ndim == 2 and lines.shape[1] == 5
+    hard_k, _, _ = _get_kernels()
+    sh_max = min(strip_h, H)
+    init_strip = (
+        torch.tensor(bg_rgb, device=lines.device, dtype=torch.float32)
+        .view(1, 1, 3)
+        .expand(sh_max, W, 3)
+        .contiguous()
+    )
+    out_strip = torch.empty((sh_max, W, 3), device=lines.device, dtype=torch.float32)
+    block = (16, 16, 1)
+
+    for y0 in range(0, H, strip_h):
+        sh = min(strip_h, H - y0)
+        grid = ((W + 15) // 16, (sh + 15) // 16, 1)
+        with _ext_stream():
+            hard_k(
+                grid,
+                block,
+                (
+                    _as_cp(init_strip[:sh]),
+                    _as_cp(lines),
+                    _as_cp(out_strip[:sh]),
+                    np.int32(sh),
+                    np.int32(W),
+                    np.int32(N),
+                    np.float32(width),
+                    np.float32(alpha),
+                    np.int32(y0),
+                    np.int32(H),
+                ),
+            )
+        arr = (torch.clamp(out_strip[:sh], 0.0, 1.0) * 255.0 + 0.5).to(torch.uint8).cpu().numpy()
+        out_u8[y0 : y0 + sh] = arr
+
+    return out_u8
+
+
+@torch.no_grad()
+def scale_lines_to_resolution(
+    lines: torch.Tensor,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+    src_line_width: float,
+) -> tuple[torch.Tensor, float]:
+    """Losslessly affine-transform centered [rho, theta, R, G, B] lines from (src_w, src_h) to (dst_w, dst_h)."""
+    s_x = float(dst_w) / float(src_w)
+    s_y = float(dst_h) / float(src_h)
+    dst_line_width = float(src_line_width) * math.sqrt(s_x * s_y)
+    if lines.shape[0] == 0:
+        return lines.clone(), dst_line_width
+
+    rho = lines[:, 0].to(torch.float64)
+    th = lines[:, 1].to(torch.float64)
+    nx = torch.cos(th) / s_x
+    ny = torch.sin(th) / s_y
+    norm = torch.hypot(nx, ny).clamp_min(1e-12)
+    th_dst = torch.atan2(ny, nx)
+    rho_dst = rho / norm
+
+    neg = th_dst < 0.0
+    th_dst = torch.where(neg, th_dst + math.pi, th_dst)
+    rho_dst = torch.where(neg, -rho_dst, rho_dst)
+
+    over = th_dst >= math.pi
+    th_dst = torch.where(over, th_dst - math.pi, th_dst)
+    rho_dst = torch.where(over, -rho_dst, rho_dst)
+
+    out = torch.cat([rho_dst.to(torch.float32).unsqueeze(1), th_dst.to(torch.float32).unsqueeze(1), lines[:, 2:5]], dim=1)
+    return out.contiguous(), dst_line_width
 
 
 class SoftLineRenderFn(Function):
@@ -864,9 +966,12 @@ class SoftLineRenderFn(Function):
         out = torch.empty_like(init_canvas)
         need_grad = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
         num_chunks = (N + _CHUNK_SIZE - 1) // _CHUNK_SIZE
+        ckpt_bytes = num_chunks * H * W * 3 * 4
+        striped = bool(need_grad and ckpt_bytes > _MAX_CKPT_BYTES)
+
         ckpts = (
             torch.empty((num_chunks, H, W, 3), device=init_canvas.device, dtype=torch.float32)
-            if need_grad
+            if (need_grad and not striped)
             else None
         )
 
@@ -888,13 +993,19 @@ class SoftLineRenderFn(Function):
                     np.float32(width),
                     np.float32(alpha),
                     np.float32(tau),
-                    np.int32(1 if need_grad else 0),
+                    np.int32(1 if (need_grad and not striped) else 0),
+                    np.int32(0),
+                    np.int32(H),
                 ),
             )
 
-        ctx.save_for_backward(lines, ckpts)
+        if striped:
+            ctx.save_for_backward(init_canvas, lines)
+        else:
+            ctx.save_for_backward(lines, ckpts)
         ctx.params = (H, W, N, num_chunks, float(width), float(alpha), float(tau))
         ctx.N = N
+        ctx.striped = striped
         return out
 
     @staticmethod
@@ -902,35 +1013,93 @@ class SoftLineRenderFn(Function):
         if ctx.N == 0:
             return grad_out.clone(), None, None, None, None
 
-        lines, ckpts = ctx.saved_tensors
         H, W, N, num_chunks, width, alpha, tau = ctx.params
         grad_out = grad_out.contiguous()
-
-        grad_init = torch.empty((H, W, 3), device=lines.device, dtype=torch.float32)
-        grad_lines = torch.zeros((N, 5), device=lines.device, dtype=torch.float32)
-
-        _, _, soft_bwd_k = _get_kernels()
-        grid = ((W + 15) // 16, (H + 15) // 16, 1)
+        grad_init = torch.empty((H, W, 3), device=grad_out.device, dtype=torch.float32)
+        grad_lines = torch.zeros((N, 5), device=grad_out.device, dtype=torch.float32)
+        _, soft_fwd_k, soft_bwd_k = _get_kernels()
         block = (16, 16, 1)
-        with _ext_stream():
-            soft_bwd_k(
-                grid,
-                block,
-                (
-                    _as_cp(lines),
-                    _as_cp(ckpts),
-                    _as_cp(grad_out),
-                    _as_cp(grad_init),
-                    _as_cp(grad_lines),
-                    np.int32(H),
-                    np.int32(W),
-                    np.int32(N),
-                    np.int32(num_chunks),
-                    np.float32(width),
-                    np.float32(alpha),
-                    np.float32(tau),
-                ),
-            )
+
+        if not ctx.striped:
+            lines, ckpts = ctx.saved_tensors
+            grid = ((W + 15) // 16, (H + 15) // 16, 1)
+            with _ext_stream():
+                soft_bwd_k(
+                    grid,
+                    block,
+                    (
+                        _as_cp(lines),
+                        _as_cp(ckpts),
+                        _as_cp(grad_out),
+                        _as_cp(grad_init),
+                        _as_cp(grad_lines),
+                        np.int32(H),
+                        np.int32(W),
+                        np.int32(N),
+                        np.int32(num_chunks),
+                        np.float32(width),
+                        np.float32(alpha),
+                        np.float32(tau),
+                        np.int32(0),
+                        np.int32(H),
+                    ),
+                )
+        else:
+            init_canvas, lines = ctx.saved_tensors
+            budget = min(_MAX_CKPT_BYTES // 2, 128 * 1024 * 1024)
+            raw_sh = (budget // max(num_chunks * W * 12, 1)) // 16 * 16
+            strip_h = min(H, max(16, raw_sh))
+            strip_ckpts_flat = torch.empty(num_chunks * strip_h * W * 3, device=lines.device, dtype=torch.float32)
+            strip_out_buf = torch.empty((strip_h, W, 3), device=lines.device, dtype=torch.float32)
+
+            for y0 in range(0, H, strip_h):
+                sh = min(strip_h, H - y0)
+                grid = ((W + 15) // 16, (sh + 15) // 16, 1)
+                ckpts_s = strip_ckpts_flat[: num_chunks * sh * W * 3].view(num_chunks, sh, W, 3)
+                init_s = init_canvas[y0 : y0 + sh].contiguous()
+                out_s = strip_out_buf[:sh]
+                gout_s = grad_out[y0 : y0 + sh].contiguous()
+                ginit_s = grad_init[y0 : y0 + sh]
+                with _ext_stream():
+                    soft_fwd_k(
+                        grid,
+                        block,
+                        (
+                            _as_cp(init_s),
+                            _as_cp(lines),
+                            _as_cp(out_s),
+                            _as_cp(ckpts_s),
+                            np.int32(sh),
+                            np.int32(W),
+                            np.int32(N),
+                            np.float32(width),
+                            np.float32(alpha),
+                            np.float32(tau),
+                            np.int32(1),
+                            np.int32(y0),
+                            np.int32(H),
+                        ),
+                    )
+                    soft_bwd_k(
+                        grid,
+                        block,
+                        (
+                            _as_cp(lines),
+                            _as_cp(ckpts_s),
+                            _as_cp(gout_s),
+                            _as_cp(ginit_s),
+                            _as_cp(grad_lines),
+                            np.int32(sh),
+                            np.int32(W),
+                            np.int32(N),
+                            np.int32(num_chunks),
+                            np.float32(width),
+                            np.float32(alpha),
+                            np.float32(tau),
+                            np.int32(y0),
+                            np.int32(H),
+                        ),
+                    )
 
         return (
             grad_init if ctx.needs_input_grad[0] else None,

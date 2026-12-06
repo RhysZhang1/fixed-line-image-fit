@@ -59,17 +59,18 @@
 - 通过工作区软链接 `models/` 直接复用本地基础模型：实现 `focus_cv`、`dinov3_focus`、`radio_focus`、`dino_b8_focus` 与 `dinov2_perceptual`（跑 1 次即释放显存）。
 - **实测结果**：`dinov3_focus`（`~0.26s`）与 `radio_focus`（`~0.28s`）显著改善主体聚焦效果，共同主体区 `Focus-PSNR` 提升 **+1.06 至 +1.45 dB**（`流萤` `18.69 -> 19.75 dB`，`芙宁娜` `19.37 -> 20.82 dB`，`胡桃` `20.30 -> 21.41 dB`），选定 `dinov3_focus` 作为默认主体权重插件；`dinov2_perceptual` 拖慢速度且降质，不纳入默认配方。
 
-### Phase 4：三模式自动选参 + 主体加权早停 + 结构化导出（当前阶段）
+### Phase 4：三模式自动选参 + 主体加权早停 + 结构化导出（已完成）
 - `marginal_gain` & `auto` Stopper：监控主体加权 `Focus-PSNR` 边际收益，连续低收益自动止步于拐点 $N^*$（仅当用户未锁定 `N` 时生效）。
 - `optical_auto` ConfigResolver：统一支持 4 种参数组合——全锁定、锁定 `(w, α)` + `N=None` 自动早停、锁定 `N` + `256px` 试探选 `(w*, α*)`、全留空 `256px` 代理试探选 `(w*, α*)` + 主体早停。
-- 默认每次运行保存完整线条参数 `lines.json` 与 `result.png`（若有非均匀权重则附带 `weight_map.png`），**默认不生成 `.mp4` 视频**以免拖累绘制流程。
+- 默认每次运行保存完整线条参数 `lines.json` 与 `result.png`（若有非均匀权重则附带 `weight_map.png`），**默认不生成 `.mp4` 视频**。
 
-### Phase 5 & 后续待办事项（TODO）
-- **Phase 5：高分辨率（如 8K `胡桃.png` `7087×4134`）支持与统一 CLI**：
-  - 工作分辨率优化完后等比缩放 `(rho, width)`，纯前向分条带导出原生 8K 无锯齿硬切 PNG 与完整 `lines.json`。
-  - 统一 CLI 入口（`src/cli.py`）支持单图全自动、自定义参数、插件自由组合与消融对比报告。
-- **后续可选工具 TODO（不接入默认主流程）**：
-  - 离线绘图过程视频生成：提供按需从已导出的 `lines.json` 离线回放生成 `.mp4` 进度视频的独立脚本/CLI 开关（基于 `render_replay_mp4`），仅在用户显式请求时执行。
+### Phase 5：原生 8K 高分辨率条带渲染 + 低显存高分精修 + 统一 CLI（已完成）
+- **CUDA 条带低显存渲染与精确反向传播**（`src/renderer.py`）：
+  - `hard_render_lines_striped`、`scale_lines_to_resolution` 与自动分条带无额外检查点显存的 `SoftLineRenderFn`（超出 `256 MB` 阈值自动按条带重算前向与反向）：单元测试 `max_uint8_diff=0`，条带反向余弦相似度 `1.0000000`。
+- **原生 8K（`胡桃.png` `7087×4134`）实测**：
+  - `512px -> 8K`：`N=21,008`，工作分辨率拟合 `11.70s`，8K 纯硬切 GPU 条带渲染仅 **0.51s**（PNG 编码写盘 `7.88s`），矢量等比缩放线宽 `22.13px`，对比 `512px` 双三次放大清晰无模糊且无条带接缝。
+  - `1536px -> 8K`：`N=26,000`，`1536×896` 拟合 `66.82s`（含 `dinov3_focus` 峰值显存 `1364.4 MB`，8 GB 显卡余量充足），8K GPU 渲染 **0.62s**（PNG 保存 `6.73s`），线宽精细度翻倍（`11.07px`）。
+- **统一 CLI 入口（[src/cli.py](src/cli.py)）**：提供 `fit`（含 `--export-native` / `--export-long-edge`）、`compare`、`export-hires`、`replay`（显式按需离线从 `lines.json` 生成 MP4）及 `list-plugins` 五个子命令。
 
 ---
 

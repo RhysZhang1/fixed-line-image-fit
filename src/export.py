@@ -2,12 +2,13 @@ import json
 import math
 import os
 import subprocess
+import time
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont
 
-from renderer import hard_render_lines
+from renderer import hard_render_lines, hard_render_lines_striped, scale_lines_to_resolution
 from optimize import canonicalize_lines
 
 
@@ -117,7 +118,7 @@ def compute_early_survival(H: int, W: int, lines: torch.Tensor, width: float, al
     yy, xx = torch.meshgrid(ys, xs, indexing="ij")
     hits = torch.zeros((H, W), device=device, dtype=torch.int32)
     hw = 0.5 * width
-    chunk = 256
+    chunk = max(16, min(256, int(64 * 1024 * 1024 // max(H * W * 4, 1))))
     N = lines.shape[0]
     for start in range(0, N, chunk):
         sub = lines[start : start + chunk]
@@ -362,6 +363,121 @@ def make_comparison_grid(
         board.paste(pil_img, (x0, y0 + header_h))
 
     board.save(path)
+
+
+@torch.no_grad()
+def export_hires_from_lines(
+    lines: torch.Tensor,
+    src_w: int,
+    src_h: int,
+    src_line_width: float,
+    alpha: float,
+    bg_rgb: tuple[float, float, float],
+    dst_w: int,
+    dst_h: int,
+    out_png_path: str,
+    out_json_path: str | None = None,
+    strip_h: int = 512,
+    extra_meta: dict | None = None,
+) -> dict:
+    """Losslessly scale centered lines to (dst_w, dst_h) and striped-render to PNG (plus optional scaled JSON)."""
+    parent = os.path.dirname(out_png_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    scaled_lines, dst_lw = scale_lines_to_resolution(lines, src_w, src_h, dst_w, dst_h, src_line_width)
+
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    arr_u8 = hard_render_lines_striped(
+        scaled_lines,
+        H=int(dst_h),
+        W=int(dst_w),
+        width=float(dst_lw),
+        alpha=float(alpha),
+        bg_rgb=tuple(float(x) for x in bg_rgb),
+        strip_h=int(strip_h),
+    )
+    torch.cuda.synchronize()
+    render_seconds = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    Image.fromarray(arr_u8, mode="RGB").save(out_png_path)
+    save_seconds = time.perf_counter() - t1
+
+    if out_json_path is not None:
+        meta = dict(extra_meta) if extra_meta else {}
+        meta["scaled_from"] = {"width": int(src_w), "height": int(src_h), "line_width": float(src_line_width)}
+        save_lines_json(
+            out_json_path,
+            scaled_lines,
+            width=int(dst_w),
+            height=int(dst_h),
+            line_width=float(dst_lw),
+            alpha=float(alpha),
+            bg_rgb=tuple(float(x) for x in bg_rgb),
+            extra_meta=meta,
+        )
+
+    return {
+        "src_w": int(src_w),
+        "src_h": int(src_h),
+        "dst_w": int(dst_w),
+        "dst_h": int(dst_h),
+        "dst_line_width": float(dst_lw),
+        "num_lines": int(scaled_lines.shape[0]),
+        "render_seconds": float(render_seconds),
+        "save_seconds": float(save_seconds),
+    }
+
+
+@torch.no_grad()
+def export_hires_from_json(
+    json_path: str,
+    out_png_path: str,
+    dst_w: int | None = None,
+    dst_h: int | None = None,
+    ref_image: str | None = None,
+    scale: float | None = None,
+    out_json_path: str | None = None,
+    strip_h: int = 512,
+) -> dict:
+    """Load lines.json, resolve target dimensions, and export lossless striped hard-cutoff PNG."""
+    with open(json_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    src_w = int(data["width"])
+    src_h = int(data["height"])
+    src_lw = float(data["line_width"])
+    alpha = float(data["alpha"])
+    bg_rgb = tuple(float(x) for x in data["bg_rgb"])
+    lines = torch.tensor(data["lines"], device="cuda", dtype=torch.float32)
+
+    if ref_image is not None:
+        with Image.open(ref_image) as im:
+            dst_w, dst_h = im.size
+    elif scale is not None:
+        dst_w = max(1, int(round(src_w * float(scale))))
+        dst_h = max(1, int(round(src_h * float(scale))))
+    elif dst_w is not None and dst_h is None:
+        dst_h = max(1, int(round(src_h * (float(dst_w) / src_w))))
+    elif dst_h is not None and dst_w is None:
+        dst_w = max(1, int(round(src_w * (float(dst_h) / src_h))))
+    elif dst_w is None and dst_h is None:
+        dst_w, dst_h = src_w, src_h
+
+    return export_hires_from_lines(
+        lines=lines,
+        src_w=src_w,
+        src_h=src_h,
+        src_line_width=src_lw,
+        alpha=alpha,
+        bg_rgb=bg_rgb,
+        dst_w=int(dst_w),
+        dst_h=int(dst_h),
+        out_png_path=out_png_path,
+        out_json_path=out_json_path,
+        strip_h=strip_h,
+        extra_meta=data.get("meta"),
+    )
 
 
 @torch.no_grad()
