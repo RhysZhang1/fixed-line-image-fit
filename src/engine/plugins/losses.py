@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn.functional as F
 from engine.registry import get_loss, register_loss
@@ -139,6 +140,82 @@ def oklab_color_loss(
             t = F.avg_pool2d(t, kernel_size=2, stride=2, ceil_mode=True)
             w_map = F.avg_pool2d(w_map, kernel_size=2, stride=2, ceil_mode=True)
     return total
+
+
+_DINOV2_CACHE = {"model": None, "tgt_key": None, "tgt_feats": None}
+
+
+def _get_dinov2_model(ckpt_path: str, device: torch.device):
+    if _DINOV2_CACHE["model"] is None:
+        import timm
+
+        model = timm.create_model("vit_base_patch14_reg4_dinov2.lvd142m", pretrained=False, dynamic_img_size=True)
+        sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if "register_tokens" in sd:
+            sd["reg_token"] = sd.pop("register_tokens")
+        if sd["pos_embed"].shape[1] == model.pos_embed.shape[1] + 1:
+            sd["cls_token"] = sd["cls_token"] + sd["pos_embed"][:, :1, :]
+            sd["pos_embed"] = sd["pos_embed"][:, 1:, :]
+        model.load_state_dict(sd, strict=False)
+        model = model.to(device=device, dtype=torch.bfloat16).eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        _DINOV2_CACHE["model"] = model
+    return _DINOV2_CACHE["model"]
+
+
+@register_loss("dinov2_perceptual")
+def dinov2_perceptual_loss(
+    pred_hwc: torch.Tensor,
+    target_hwc: torch.Tensor,
+    weight_map: torch.Tensor | None = None,
+    ckpt_path: str = "models/DINOv2/dinov2_vitb14_reg4_pretrain.pth",
+    long_edge: int = 280,
+    **kwargs,
+) -> torch.Tensor:
+    """Lightweight frozen DINOv2 ViT-B/14 reg4 patch cosine perceptual loss."""
+    model = _get_dinov2_model(ckpt_path, pred_hwc.device)
+    H, W, _ = target_hwc.shape
+    scale = long_edge / max(H, W)
+    nh = max(14, int(round((H * scale) / 14)) * 14)
+    nw = max(14, int(round((W * scale) / 14)) * 14)
+    hp, wp = nh // 14, nw // 14
+    num_prefix = int(getattr(model, "num_prefix_tokens", 5))
+
+    mean = torch.tensor([0.485, 0.456, 0.406], device=pred_hwc.device, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=pred_hwc.device, dtype=torch.float32).view(1, 3, 1, 1)
+
+    t_key = (target_hwc.data_ptr(), tuple(target_hwc.shape), nh, nw)
+    if _DINOV2_CACHE["tgt_key"] != t_key:
+        with torch.no_grad():
+            t_in = F.interpolate(
+                target_hwc.permute(2, 0, 1).unsqueeze(0),
+                size=(nh, nw),
+                mode="bilinear",
+                align_corners=False,
+            )
+            t_norm = ((t_in - mean) / std).to(torch.bfloat16)
+            t_tok = model.forward_features(t_norm)[:, num_prefix:, :].float()
+            _DINOV2_CACHE["tgt_feats"] = F.normalize(t_tok, dim=-1).detach()
+            _DINOV2_CACHE["tgt_key"] = t_key
+
+    p_in = F.interpolate(
+        pred_hwc.permute(2, 0, 1).unsqueeze(0),
+        size=(nh, nw),
+        mode="bilinear",
+        align_corners=False,
+    )
+    p_norm = ((p_in - mean) / std).to(torch.bfloat16)
+    p_tok = model.forward_features(p_norm)[:, num_prefix:, :].float()
+    p_feats = F.normalize(p_tok, dim=-1)
+
+    cos_sim = (p_feats * _DINOV2_CACHE["tgt_feats"]).sum(dim=-1)  # (1, hp*wp)
+    per_patch = 1.0 - cos_sim
+    if weight_map is not None:
+        w_patch = F.adaptive_avg_pool2d(weight_map.view(1, 1, H, W), (hp, wp)).view(1, hp * wp)
+        w_patch = w_patch / torch.clamp(w_patch.mean(), min=1e-6)
+        return (per_patch * w_patch).mean()
+    return per_patch.mean()
 
 
 def build_composite_loss(loss_specs: list[PluginSpec]):

@@ -5,9 +5,13 @@ description = "Fit an image by alpha-compositing fixed-width, fixed-opacity full
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "cupy-cuda13x>=14.2",
+    "einops>=0.8.2",
     "numpy>=2.0",
     "pillow>=11.0",
+    "safetensors>=0.8.0",
+    "timm>=1.0.31",
     "torch>=2.7",
+    "transformers>=5.26.0",
 ]
 
 [tool.uv]
