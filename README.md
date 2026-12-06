@@ -34,6 +34,8 @@ uv sync
 
 ## 统一命令行工具 (`src/cli.py`)
 
+> **自动输出编号（防误覆盖）**：`fit` 默认写入 `outputs/runs/<图名>/001/`、`002/`…，`compare` 默认写入 `outputs/compare/<图名>/001/`、`002/`…；若显式传入 `--out-dir`、`--out-png` 或 `--out-mp4` 且目标已存在/非空，会自动递增为 `_001`、`_002`…（需要直接覆盖原路径时加 `--overwrite`）。
+
 ### 1. 查看全部已注册插件
 ```bash
 .venv/bin/python src/cli.py list-plugins
@@ -58,14 +60,14 @@ uv sync
 
 ### 4. 已保存 `lines.json` 无损高分渲染
 ```bash
-.venv/bin/python src/cli.py export-hires outputs/runs/胡桃/lines.json --ref-image example/胡桃.png --out-png outputs/runs/胡桃/result_8k.png
+.venv/bin/python src/cli.py export-hires outputs/runs/胡桃/001/lines.json --ref-image example/胡桃.png --out-png outputs/runs/胡桃/001/result_8k.png
 # 或按倍率放大
-.venv/bin/python src/cli.py export-hires outputs/runs/流萤/lines.json --scale 2.0 --out-png outputs/runs/流萤/result_2x.png
+.venv/bin/python src/cli.py export-hires outputs/runs/流萤/001/lines.json --scale 2.0 --out-png outputs/runs/流萤/001/result_2x.png
 ```
 
 ### 5. 可选离线绘图过程回放（默认不生成视频）
 ```bash
-.venv/bin/python src/cli.py replay outputs/runs/流萤/lines.json --out-mp4 outputs/runs/流萤/replay.mp4
+.venv/bin/python src/cli.py replay outputs/runs/流萤/001/lines.json --out-mp4 outputs/runs/流萤/001/replay.mp4
 ```
 
 ---

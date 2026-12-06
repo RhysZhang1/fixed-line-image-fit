@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 import time
 import numpy as np
@@ -258,13 +259,58 @@ def render_weight_map_overlay(target_hwc: torch.Tensor, wmap: torch.Tensor) -> t
     return torch.clamp(0.45 * target_hwc + 0.55 * heat, 0.0, 1.0)
 
 
+def allocate_numbered_dir(parent_dir: str, prefix: str = "", digits: int = 3) -> str:
+    """Allocate the next monotonic numbered subdirectory under parent_dir (e.g. 001, 002)."""
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    nums: list[int] = []
+    if os.path.isdir(parent_dir):
+        for entry in os.listdir(parent_dir):
+            m = pat.match(entry)
+            if m:
+                nums.append(int(m.group(1)))
+    next_idx = max(nums, default=0) + 1
+    return os.path.join(parent_dir, f"{prefix}{next_idx:0{digits}d}")
+
+
+def resolve_unique_dir(path: str, digits: int = 3, overwrite: bool = False) -> str:
+    """Return path if empty/missing/overwrite, else next monotonically numbered sibling (<name>_001)."""
+    norm = os.path.normpath(path)
+    if overwrite or not os.path.exists(norm) or (os.path.isdir(norm) and not os.listdir(norm)):
+        return norm
+    parent = os.path.dirname(norm) or "."
+    base = os.path.basename(norm)
+    pat = re.compile(rf"^{re.escape(base)}_(\d+)$")
+    nums = [int(m.group(1)) for entry in os.listdir(parent) if (m := pat.match(entry))]
+    next_idx = max(nums, default=0) + 1
+    return os.path.join(parent, f"{base}_{next_idx:0{digits}d}")
+
+
+def resolve_unique_file(path: str, digits: int = 3, overwrite: bool = False) -> str:
+    """Return path if missing/overwrite, else next monotonically numbered file (<stem>_001<ext>)."""
+    if overwrite or not os.path.exists(path):
+        return path
+    parent = os.path.dirname(path) or "."
+    stem, ext = os.path.splitext(os.path.basename(path))
+    pat = re.compile(rf"^{re.escape(stem)}_(\d+){re.escape(ext)}$")
+    nums = (
+        [int(m.group(1)) for entry in os.listdir(parent) if (m := pat.match(entry))]
+        if os.path.isdir(parent)
+        else []
+    )
+    next_idx = max(nums, default=0) + 1
+    return os.path.join(parent, f"{stem}_{next_idx:0{digits}d}{ext}")
+
+
 def save_run_outputs(
     out_dir: str,
     result: dict,
     target_hwc: torch.Tensor | None = None,
     include_weight_map: bool = True,
-):
+    auto_number: bool = False,
+) -> str:
     """Save result.png, full lines.json (with metadata), and optional weight_map.png. Never renders MP4."""
+    if auto_number:
+        out_dir = resolve_unique_dir(out_dir, overwrite=False)
     os.makedirs(out_dir, exist_ok=True)
     final_img = result["final_img"]
     H, W, _ = final_img.shape
@@ -304,6 +350,7 @@ def save_run_outputs(
                 v = (wmap - wmap.min()) / max(float((wmap.max() - wmap.min()).item()), 1e-6)
                 vis = v.unsqueeze(-1).expand(H, W, 3)
             save_png(os.path.join(out_dir, "weight_map.png"), vis)
+    return out_dir
 
 
 def _get_font(size: int = 16):

@@ -1,7 +1,13 @@
 import os
 import torch
 
-from export import load_image_long_edge, make_comparison_grid, save_lines_json, save_png
+from export import (
+    load_image_long_edge,
+    make_comparison_grid,
+    resolve_unique_dir,
+    save_lines_json,
+    save_png,
+)
 from engine.pipeline import run_recipe
 from engine.types import Recipe
 
@@ -14,8 +20,17 @@ def run_ablation(
     save_prefix: str | None = None,
     out_dir: str | None = None,
     verify_init_canvas: bool = True,
+    auto_number: bool = False,
 ) -> list[dict]:
     """Run multiple Recipes on the same image, save comparison grid, and print metrics table."""
+    if out_dir and auto_number:
+        orig_out_dir = out_dir
+        out_dir = resolve_unique_dir(out_dir, overwrite=False)
+        if os.path.normpath(os.path.abspath(os.path.dirname(out_grid_path))) == os.path.normpath(
+            os.path.abspath(orig_out_dir)
+        ):
+            out_grid_path = os.path.join(out_dir, os.path.basename(out_grid_path))
+
     target = load_image_long_edge(img_path, long_edge=long_edge, device="cuda")
     H, W, _ = target.shape
     results = []

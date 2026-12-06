@@ -20,6 +20,7 @@ def run_recipe(
     init_canvas: torch.Tensor | None = None,
     verify_init_canvas: bool = False,
     out_dir: str | None = None,
+    auto_number: bool = False,
 ) -> dict:
     """Execute a 6-slot plugin Recipe on target (H, W, 3) CUDA float32 tensor."""
     assert target.is_cuda and target.dtype == torch.float32
@@ -111,5 +112,6 @@ def run_recipe(
         "stage_times": stage_times,
     }
     if out_dir is not None:
-        save_run_outputs(out_dir, result, target_hwc=target)
+        saved_dir = save_run_outputs(out_dir, result, target_hwc=target, auto_number=auto_number)
+        result["out_dir"] = saved_dir
     return result

@@ -80,8 +80,8 @@
 - `outputs/`：按阶段/图像/配方分层组织（git 忽略），避免散落根目录：
   - `outputs/legacy_v1/`：V1 基线实验归档
   - `outputs/phase1/`、`outputs/phase2/`、`outputs/phase3/`：各阶段对比消融图
-  - `outputs/phase4/<image>/<recipe>/`（后续统一按此单次运行目录规范输出）：
+  - `outputs/phase4/<image>/<recipe>/`、`outputs/runs/<image>/<001|002|...>/` 与 `outputs/compare/<image>/<001|002|...>/`（默认自动递增编号防止覆盖；显式路径撞车时自动追加 `_001` 后缀，需覆盖时可传 `--overwrite`）：
     - `result.png`：最终纯硬切渲染结果
     - `lines.json`：完整有序线条参数 `[rho, theta, R, G, B]` 及画布尺寸/线宽/不透明度/指标/耗时元数据
     - `weight_map.png`：视觉焦点权重热力图（非均匀权重时保存）
-    - `compare.png`：多配方横向消融对比图（置于 `outputs/phase4/<image>/compare.png`）
+    - `compare.png`：多配方横向消融对比图

@@ -20,10 +20,13 @@ from engine.registry import (
 )
 from engine.types import PluginSpec, Recipe
 from export import (
+    allocate_numbered_dir,
     export_hires_from_json,
     export_hires_from_lines,
     load_image_long_edge,
     render_replay_mp4,
+    resolve_unique_dir,
+    resolve_unique_file,
 )
 
 
@@ -80,7 +83,11 @@ def cmd_list_plugins(_args):
 
 def cmd_fit(args):
     stem = os.path.splitext(os.path.basename(args.image))[0]
-    out_dir = args.out_dir or os.path.join("outputs", "runs", stem)
+    if args.out_dir is None:
+        base = os.path.join("outputs", "runs", stem)
+        out_dir = os.path.join(base, "001") if args.overwrite else allocate_numbered_dir(base)
+    else:
+        out_dir = resolve_unique_dir(args.out_dir, overwrite=args.overwrite)
     bg_rgb = _parse_bg(args.bg)
 
     with Image.open(args.image) as im:
@@ -215,7 +222,11 @@ def _build_compare_recipe(tag: str, width: float, alpha: float, num_lines: int) 
 
 def cmd_compare(args):
     stem = os.path.splitext(os.path.basename(args.image))[0]
-    out_dir = args.out_dir or os.path.join("outputs", "compare", stem)
+    if args.out_dir is None:
+        base = os.path.join("outputs", "compare", stem)
+        out_dir = os.path.join(base, "001") if args.overwrite else allocate_numbered_dir(base)
+    else:
+        out_dir = resolve_unique_dir(args.out_dir, overwrite=args.overwrite)
     recipes = [_build_compare_recipe(r, args.width, args.alpha, args.num_lines) for r in args.recipes]
     run_ablation(
         img_path=args.image,
@@ -228,31 +239,34 @@ def cmd_compare(args):
 
 
 def cmd_export_hires(args):
+    out_png = resolve_unique_file(args.out_png, overwrite=args.overwrite)
+    out_json = resolve_unique_file(args.out_json, overwrite=args.overwrite) if args.out_json else None
     info = export_hires_from_json(
         json_path=args.lines_json,
-        out_png_path=args.out_png,
+        out_png_path=out_png,
         dst_w=args.width,
         dst_h=args.height,
         ref_image=args.ref_image,
         scale=args.scale,
-        out_json_path=args.out_json,
+        out_json_path=out_json,
         strip_h=args.strip_h,
     )
     print(
         f"[ExportHires] {info['src_w']}x{info['src_h']} -> {info['dst_w']}x{info['dst_h']} | "
         f"N={info['num_lines']} | scaled_line_width={info['dst_line_width']:.4f} | "
-        f"render={info['render_seconds']:.2f}s | save_png={info['save_seconds']:.2f}s | out={args.out_png}"
+        f"render={info['render_seconds']:.2f}s | save_png={info['save_seconds']:.2f}s | out={out_png}"
     )
 
 
 def cmd_replay(args):
+    out_mp4 = resolve_unique_file(args.out_mp4, overwrite=args.overwrite)
     render_replay_mp4(
         json_path=args.lines_json,
-        mp4_path=args.out_mp4,
+        mp4_path=out_mp4,
         num_frames=args.num_frames,
         fps=args.fps,
     )
-    print(f"[Replay] Saved offline progression video to {args.out_mp4}")
+    print(f"[Replay] Saved offline progression video to {out_mp4}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -278,6 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fit.add_argument("--export-native", action="store_true", help="Also striped-render native original resolution PNG+JSON")
     p_fit.add_argument("--export-long-edge", type=int, default=None, help="Also striped-render target long-edge PNG+JSON")
     p_fit.add_argument("--strip-h", type=int, default=512, help="Strip height for high-res striped render")
+    p_fit.add_argument("--overwrite", action="store_true", help="Overwrite existing output folder instead of auto-numbering")
     p_fit.set_defaults(func=cmd_fit)
 
     p_cmp = sub.add_parser("compare", help="Run multi-recipe comparison grid on one image")
@@ -293,6 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--width", type=float, default=1.6)
     p_cmp.add_argument("--alpha", type=float, default=0.04)
     p_cmp.add_argument("--num-lines", type=int, default=20000)
+    p_cmp.add_argument("--overwrite", action="store_true", help="Overwrite existing output folder instead of auto-numbering")
     p_cmp.set_defaults(func=cmd_compare)
 
     p_exp = sub.add_parser("export-hires", help="Losslessly render saved lines.json at higher resolution")
@@ -304,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--height", type=int, default=None, help="Target output height")
     p_exp.add_argument("--scale", type=float, default=None, help="Uniform resolution scale factor")
     p_exp.add_argument("--strip-h", type=int, default=512, help="Strip height (default 512)")
+    p_exp.add_argument("--overwrite", action="store_true", help="Overwrite existing output file instead of auto-numbering")
     p_exp.set_defaults(func=cmd_export_hires)
 
     p_rep = sub.add_parser("replay", help="Offline optional drawing replay MP4 from lines.json")
@@ -311,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--out-mp4", required=True, help="Output MP4 path")
     p_rep.add_argument("--num-frames", type=int, default=120)
     p_rep.add_argument("--fps", type=int, default=30)
+    p_rep.add_argument("--overwrite", action="store_true", help="Overwrite existing MP4 instead of auto-numbering")
     p_rep.set_defaults(func=cmd_replay)
 
     return parser
