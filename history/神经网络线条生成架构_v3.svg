@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1900" height="1380" viewBox="0 0 1900 1380" role="img" aria-labelledby="title desc">
+  <title id="title">改进版全局集合预测线条网络</title>
+  <desc id="desc">网络以全局集合预测为主，通过粗 Hough 几何加连续微调、固定阶段顺序与块内可学习排序生成全体线条。随后用少量全局渲染-残差-refinement 轮次联合修正全部线条，不采用数百步强递推。</desc>
+  <defs>
+    <marker id="a" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L11,5.5 L0,11 z" fill="#44546a"/></marker>
+    <marker id="g" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L11,5.5 L0,11 z" fill="#bd2f57"/></marker>
+    <style>
+      .bg{fill:#f7f9fc}.frame{fill:#fff;stroke:#cbd5e1;stroke-width:1.5;rx:20;ry:20}.node{stroke-width:2;rx:15;ry:15}.input{fill:#e0f2fe;stroke:#087a9e}.feat{fill:#ebe7ff;stroke:#6840cc}.plan{fill:#fff5cd;stroke:#bd7b12}.geo{fill:#e3f6e9;stroke:#19834b}.token{fill:#ffe6ee;stroke:#bf3b61}.train{fill:#f0e7ff;stroke:#7440db}.infer{fill:#e6f3ff;stroke:#2164d4}.optional{fill:#fff8e7;stroke:#bb7e1d;stroke-dasharray:7 5}.title{font:700 31px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#172033}.subtitle{font:400 16px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#60708a}.section{font:700 18px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#334155}.label{font:700 17px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#172033;text-anchor:middle}.small{font:400 14px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#394a63;text-anchor:middle}.tiny{font:400 12px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#4a5b73;text-anchor:middle}.edge{fill:none;stroke:#44546a;stroke-width:2.5;marker-end:url(#a)}.thin{fill:none;stroke:#64748b;stroke-width:2;marker-end:url(#a)}.dash{fill:none;stroke:#a47618;stroke-width:2;stroke-dasharray:7 5;marker-end:url(#a)}.back{fill:none;stroke:#bd2f57;stroke-width:2.6;stroke-dasharray:8 6;marker-end:url(#g)}.note{fill:#fffdf4;stroke:#d5b55c;stroke-width:1.4;rx:10;ry:10}
+    </style>
+  </defs>
+  <rect class="bg" width="1900" height="1380"/>
+  <text x="65" y="54" class="title">改进版：全局集合预测 + 双参数化几何 + 少量全局 Refinement</text>
+  <text x="65" y="82" class="subtitle">核心变化：不将 20,000 根线拆成数百步强递推；先一次规划整条路线，再用 2–4 次全局残差修正共同优化。</text>
+
+  <rect x="50" y="112" width="1800" height="270" class="frame"/>
+  <text x="78" y="144" class="section">A. 全局图像理解与条件化路线计划：所有线条 query 共享同一份不可变全局信息</text>
+  <rect x="85" y="185" width="220" height="116" class="node input"/>
+  <text x="195" y="217" class="label">参考图与坐标</text><text x="195" y="245" class="small">RGB + x/y 坐标图</text><text x="195" y="269" class="tiny">B×5×H×W</text><text x="195" y="289" class="tiny">目标图也用于计算残差</text>
+  <rect x="85" y="320" width="220" height="40" class="node input"/><text x="195" y="346" class="small">固定条件：w, alpha, N, 背景 RGB</text>
+  <rect x="390" y="175" width="270" height="135" class="node feat"/>
+  <text x="525" y="208" class="label">CNN / ConvNeXt FPN</text><text x="525" y="236" class="small">局部颜色、边缘、坐标</text><text x="525" y="260" class="tiny">F4/F8/F16/F32 多尺度特征</text><text x="525" y="283" class="tiny">F16 token：d=512</text>
+  <rect x="390" y="328" width="270" height="32" class="node feat"/><text x="525" y="350" class="tiny">Condition MLP：B×6 → B×1×512</text>
+  <rect x="750" y="175" width="280" height="135" class="node feat"/>
+  <text x="890" y="208" class="label">Image Transformer Encoder</text><text x="890" y="236" class="small">多尺度全局关系</text><text x="890" y="260" class="tiny">图像记忆 token + 条件 token</text><text x="890" y="283" class="tiny">d=512，12 层，8 heads</text>
+  <rect x="1120" y="175" width="295" height="135" class="node plan"/>
+  <text x="1268" y="208" class="label">Set / Perceiver Planner</text><text x="1268" y="236" class="small">256 个 learned latent query</text><text x="1268" y="260" class="tiny">聚合构图、轮廓、色块与方向</text><text x="1268" y="283" class="tiny">PLAN：B×256×512</text>
+  <rect x="1505" y="185" width="285" height="116" class="node plan"/>
+  <text x="1648" y="217" class="label">不可变全局路线先验</text><text x="1648" y="245" class="small">所有阶段、所有 query 均可访问</text><text x="1648" y="269" class="small">不依赖长递推状态保存信息</text>
+  <path d="M305 244 H390" class="edge"/><path d="M305 340 H390" class="edge"/><path d="M660 243 H750" class="edge"/><path d="M660 344 C720 344 710 296 750 296" class="thin"/><path d="M1030 243 H1120" class="edge"/><path d="M660 282 C930 315 1010 326 1120 285" class="thin"/><path d="M1415 243 H1505" class="edge"/>
+
+  <rect x="50" y="415" width="1800" height="430" class="frame"/>
+  <text x="78" y="447" class="section">B. 一次全局预测所有线条：固定阶段配额保证总根数，粗离散 Hough 结构 + 连续偏移避免从零回归几何</text>
+  <rect x="85" y="500" width="285" height="205" class="node plan"/>
+  <text x="228" y="533" class="label">分阶段 Query Bank</text><text x="228" y="561" class="small">固定总数 N，固定槽位身份</text><text x="228" y="589" class="tiny">阶段 0：低频 / 背景</text><text x="228" y="611" class="tiny">阶段 1：主体 / 大轮廓</text><text x="228" y="633" class="tiny">阶段 2：局部结构</text><text x="228" y="655" class="tiny">阶段 3：高频细节</text><text x="228" y="683" class="tiny">各阶段配额 N₀+N₁+N₂+N₃=N</text>
+  <rect x="455" y="500" width="315" height="205" class="node feat"/>
+  <text x="613" y="533" class="label">Set Line Decoder</text><text x="613" y="561" class="small">query 对 PLAN 与 FPN 交叉注意力</text><text x="613" y="589" class="tiny">按显存将 query 分批计算</text><text x="613" y="611" class="tiny">但不按前一根线递推</text><text x="613" y="639" class="small">输出：Z = B×N×512</text><text x="613" y="669" class="tiny">每根线由全局上下文共同决定</text>
+  <rect x="860" y="490" width="300" height="220" class="node geo"/>
+  <text x="1010" y="523" class="label">双参数化 Geometry Head</text><text x="1010" y="551" class="small">粗 Hough logits：rho_bin, theta_bin</text><text x="1010" y="575" class="tiny">soft 分类 / Gumbel 采样训练</text><text x="1010" y="605" class="small">连续偏移：delta_rho, delta_theta</text><text x="1010" y="630" class="tiny">rho = bin_center + delta_rho</text><text x="1010" y="652" class="tiny">theta = bin_center + delta_theta</text><text x="1010" y="682" class="tiny">最终仍只有 rho/theta 两个几何参数</text>
+  <rect x="1250" y="500" width="230" height="95" class="node token"/>
+  <text x="1365" y="532" class="label">Color Head</text><text x="1365" y="560" class="small">RGB = sigmoid(·)</text><text x="1365" y="580" class="tiny">几何与颜色解耦</text>
+  <rect x="1250" y="625" width="230" height="80" class="node optional"/>
+  <text x="1365" y="655" class="label">可选 RankHead</text><text x="1365" y="681" class="small">块内 priority + SoftSort</text>
+  <rect x="1570" y="500" width="220" height="205" class="node token"/>
+  <text x="1680" y="533" class="label">初始全局路线 L⁽⁰⁾</text><text x="1680" y="561" class="small">B×N×5</text><text x="1680" y="589" class="tiny">(rho, theta, R, G, B)</text><text x="1680" y="617" class="tiny">块间：阶段固定顺序</text><text x="1680" y="639" class="tiny">块内：槽位或 learned rank</text><text x="1680" y="669" class="tiny">无随机候选、无单根贪心</text>
+  <path d="M370 602 H455" class="edge"/><path d="M770 602 H860" class="edge"/><path d="M1160 548 H1250" class="edge"/><path d="M1160 657 H1250" class="dash"/><path d="M1480 548 H1570" class="edge"/><path d="M1480 665 H1570" class="dash"/><path d="M1648 301 C1648 410 613 400 613 500" class="thin"/><text x="1150" y="412" class="tiny">PLAN、FPN、固定条件广播给全部 N 个 query</text>
+
+  <rect x="50" y="878" width="1800" height="445" class="frame"/>
+  <text x="78" y="910" class="section">C. 少量全局 Refinement：渲染整条路线、看全局残差、同时修正全部线条，而非数百次长递推</text>
+  <rect x="90" y="965" width="260" height="140" class="node train"/>
+  <text x="220" y="998" class="label">SoftLineRenderer</text><text x="220" y="1026" class="small">训练专用 CUDA autograd</text><text x="220" y="1050" class="tiny">软距离场、固定 w / alpha</text><text x="220" y="1074" class="tiny">按阶段与块内顺序 alpha 合成</text>
+  <rect x="445" y="965" width="270" height="140" class="node geo"/>
+  <text x="580" y="998" class="label">全局残差金字塔</text><text x="580" y="1026" class="small">R⁽ʳ⁾ = target − render(L⁽ʳ⁾)</text><text x="580" y="1050" class="tiny">低/中/高分辨率残差特征</text><text x="580" y="1074" class="tiny">显示整个路线的真实不足</text>
+  <rect x="810" y="955" width="340" height="160" class="node feat"/>
+  <text x="980" y="988" class="label">Global Line Refinement Transformer</text><text x="980" y="1016" class="small">line query 对 PLAN 与残差金字塔交叉注意力</text><text x="980" y="1040" class="tiny">所有 N 条线并行/分批更新，不依赖前缀状态</text><text x="980" y="1065" class="tiny">输出 delta_rho, delta_theta, delta_RGB, delta_rank</text><text x="980" y="1091" class="small">L⁽ʳ⁺¹⁾ = L⁽ʳ⁾ + DeltaL⁽ʳ⁾</text>
+  <rect x="1245" y="965" width="230" height="140" class="node plan"/>
+  <text x="1360" y="998" class="label">重复 r = 0…K−1</text><text x="1360" y="1026" class="small">K = 2–4 轮</text><text x="1360" y="1050" class="tiny">不是 313 个递推块</text><text x="1360" y="1074" class="tiny">每轮都从全局误差修正</text>
+  <rect x="1570" y="965" width="225" height="140" class="node infer"/>
+  <text x="1683" y="998" class="label">严格最终导出</text><text x="1683" y="1026" class="small">最终 L⁽ᴷ⁾ → JSON</text><text x="1683" y="1050" class="tiny">HardLineRenderer：当前 CUDA 数学</text><text x="1683" y="1074" class="tiny">PNG + JSON 复放 + MP4</text>
+  <path d="M1680 705 C1680 835 220 835 220 965" class="edge"/><path d="M350 1035 H445" class="edge"/><path d="M715 1035 H810" class="edge"/><path d="M1150 1035 H1245" class="edge"/><path d="M1475 1035 H1570" class="edge"/><path d="M1360 1105 C1360 1160 980 1160 980 1115" class="edge"/>
+  <rect x="90" y="1175" width="515" height="95" class="note"/>
+  <text x="348" y="1205" class="label">训练数据与课程</text><text x="348" y="1232" class="small">先用随机合法直线图预训练：几何、alpha、顺序；</text><text x="348" y="1255" class="tiny">再用大量自然图片自监督微调：重建与视觉质量。</text>
+  <rect x="685" y="1175" width="515" height="95" class="note"/>
+  <text x="943" y="1205" class="label">反向传播与显存</text><text x="943" y="1232" class="small">仅跨 K=2–4 次 refinement；每轮梯度检查点；</text><text x="943" y="1255" class="tiny">网络 BF16，alpha 累积/残差/损失规约保持 FP32。</text>
+  <rect x="1280" y="1175" width="515" height="95" class="note"/>
+  <text x="1538" y="1205" class="label">排序头的定位</text><text x="1538" y="1232" class="small">先固定阶段与槽位顺序；基础路线稳定后，</text><text x="1538" y="1255" class="tiny">再加入仅重排局部块的 SoftSort/NeuralSort 排序头。</text>
+  <path d="M980 1115 C980 1152 600 1150 600 1105" class="back"/><text x="790" y="1146" class="tiny" fill="#bd2f57">最终重建损失通过 K 次 refinement 回传至几何头、Set Decoder、PLAN 与图像编码器</text>
+</svg>

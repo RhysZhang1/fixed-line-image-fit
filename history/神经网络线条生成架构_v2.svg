@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1900" height="1380" viewBox="0 0 1900 1380" role="img" aria-labelledby="title desc">
+  <title id="title">带持久记忆、残差反馈、截断反向传播与可选排序头的线条生成网络</title>
+  <desc id="desc">固定参数条件下，图像编码器先创建不可变全局计划。每个 RouteBlock 读取全局计划、持久记忆、低分辨率画布和残差，生成 64 根有序线条并更新状态。训练使用自监督可微渲染、梯度检查点、混合精度、截断 BPTT 和周期性长链校正，推理使用严格 CUDA 渲染。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L11,5.5 L0,11 z" fill="#44546a"/></marker>
+    <marker id="back" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth"><path d="M0,0 L11,5.5 L0,11 z" fill="#bd2f57"/></marker>
+    <style>
+      .bg{fill:#f7f9fc}.frame{fill:#fff;stroke:#cbd5e1;stroke-width:1.5;rx:20;ry:20}.node{stroke-width:2;rx:15;ry:15}.input{fill:#e0f2fe;stroke:#087a9e}.feat{fill:#ebe7ff;stroke:#6840cc}.plan{fill:#fff5cd;stroke:#bd7b12}.state{fill:#e3f6e9;stroke:#19834b}.token{fill:#ffe6ee;stroke:#bf3b61}.train{fill:#f0e7ff;stroke:#7440db}.infer{fill:#e6f3ff;stroke:#2164d4}.optional{fill:#fff8e7;stroke:#bb7e1d;stroke-dasharray:7 5}.title{font:700 31px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#172033}.subtitle{font:400 16px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#60708a}.section{font:700 18px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#334155}.label{font:700 17px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#172033;text-anchor:middle}.small{font:400 14px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#394a63;text-anchor:middle}.tiny{font:400 12px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif;fill:#4a5b73;text-anchor:middle}.edge{fill:none;stroke:#44546a;stroke-width:2.5;marker-end:url(#arrow)}.thin{fill:none;stroke:#64748b;stroke-width:2;marker-end:url(#arrow)}.dash{fill:none;stroke:#a47618;stroke-width:2;stroke-dasharray:7 5;marker-end:url(#arrow)}.back{fill:none;stroke:#bd2f57;stroke-width:2.6;stroke-dasharray:8 6;marker-end:url(#back)}.detach{fill:none;stroke:#7c3aed;stroke-width:3;stroke-dasharray:3 5}.note{fill:#fffdf4;stroke:#d5b55c;stroke-width:1.4;rx:10;ry:10}
+    </style>
+  </defs>
+  <rect class="bg" width="1900" height="1380"/>
+  <text x="65" y="54" class="title">全局路线 + 持久记忆 + 残差反馈：固定参数线条生成网络</text>
+  <text x="65" y="82" class="subtitle">目标：给定参考图与固定 w / alpha / N，预测严格有序的 N×5 线条路线；避免随机候选与单根即时贪心。</text>
+
+  <rect x="50" y="112" width="1800" height="285" class="frame"/>
+  <text x="78" y="144" class="section">A. 不可变全局信息：每个 RouteBlock 都可重新读取，避免长距离信息被状态压缩吞掉</text>
+  <rect x="85" y="185" width="225" height="120" class="node input"/>
+  <text x="198" y="217" class="label">参考图与坐标</text><text x="198" y="245" class="small">RGB B×3×H×W</text><text x="198" y="269" class="small">x/y B×2×H×W</text><text x="198" y="291" class="tiny">拼接：B×5×H×W</text>
+  <rect x="85" y="325" width="225" height="48" class="node input"/>
+  <text x="198" y="355" class="label">固定条件：w, alpha, N, 背景 RGB</text>
+  <rect x="400" y="175" width="275" height="145" class="node feat"/>
+  <text x="538" y="208" class="label">CNN / ConvNeXt FPN</text><text x="538" y="236" class="small">局部颜色、边缘、坐标</text><text x="538" y="260" class="tiny">F4/F8/F16/F32</text><text x="538" y="283" class="tiny">128 / 256 / 384 / 512 通道</text><text x="538" y="305" class="tiny">F16 token：B×(H/16·W/16)×512</text>
+  <rect x="400" y="337" width="275" height="36" class="node feat"/>
+  <text x="538" y="361" class="small">Condition MLP：B×6 → B×1×512</text>
+  <rect x="765" y="175" width="285" height="145" class="node feat"/>
+  <text x="908" y="208" class="label">Image Transformer Encoder</text><text x="908" y="236" class="small">12 层 · d=512 · 8 heads</text><text x="908" y="261" class="tiny">编码图像记忆 token</text><text x="908" y="285" class="tiny">条件 token 注入每层</text>
+  <rect x="1140" y="175" width="305" height="145" class="node plan"/>
+  <text x="1293" y="208" class="label">LatentRoutePlanner</text><text x="1293" y="236" class="small">256 个 learned latent query</text><text x="1293" y="261" class="tiny">跨注意力读取图像记忆</text><text x="1293" y="285" class="tiny">PLAN：B×256×512</text>
+  <rect x="1535" y="185" width="260" height="120" class="node plan"/>
+  <text x="1665" y="217" class="label">全局路线计划 PLAN</text><text x="1665" y="245" class="small">物体、色块、轮廓分工</text><text x="1665" y="269" class="small">跨越全程的顺序先验</text><text x="1665" y="291" class="tiny">每块可反复访问，不会被覆盖</text>
+  <path d="M310 245 H400" class="edge"/><path d="M310 349 H400" class="edge"/><path d="M675 246 H765" class="edge"/><path d="M675 355 C730 355 710 298 765 298" class="thin"/><path d="M1050 246 H1140" class="edge"/><path d="M675 288 C940 322 1020 335 1140 290" class="thin"/><path d="M1445 246 H1535" class="edge"/>
+
+  <rect x="50" y="430" width="1800" height="455" class="frame"/>
+  <text x="78" y="462" class="section">B. 动态前缀状态与 RouteBlock：每块 64 根线，保留全局计划并显式看见“已经画成什么样”</text>
+  <rect x="85" y="510" width="280" height="275" class="node state"/>
+  <text x="225" y="544" class="label">Sₖ：三部分动态状态</text>
+  <line x1="110" y1="562" x2="340" y2="562" stroke="#19834b" stroke-width="1"/>
+  <text x="225" y="592" class="small">Mₖ：256 个持久记忆 token</text><text x="225" y="613" class="tiny">B×256×512；Transformer 注意力读写</text>
+  <text x="225" y="650" class="small">Cₖ：低分辨率已绘制画布</text><text x="225" y="671" class="tiny">B×3×H/16×W/16</text>
+  <text x="225" y="708" class="small">Rₖ：低分辨率残差图</text><text x="225" y="729" class="tiny">target_low − Cₖ；显示尚未拟合区域</text>
+  <text x="225" y="760" class="tiny">初始：M₀=PLAN，C₀=背景，R₀=target_low−背景</text>
+
+  <rect x="465" y="500" width="330" height="100" class="node plan"/>
+  <text x="630" y="533" class="label">第 k 块的固定输入</text><text x="630" y="560" class="small">块号 k + 阶段编码</text><text x="630" y="584" class="tiny">64 个顺序槽位 query：第 64k+j 根</text>
+  <rect x="465" y="630" width="330" height="115" class="node state"/>
+  <text x="630" y="662" class="label">State / Residual Encoder</text><text x="630" y="689" class="small">Cₖ、Rₖ → 多尺度残差特征</text><text x="630" y="713" class="tiny">Mₖ 作为可读写 memory KV</text>
+
+  <rect x="895" y="495" width="390" height="250" class="node feat"/>
+  <text x="1090" y="530" class="label">ChunkLineDecoder（6 层）</text><text x="1090" y="560" class="small">块内 64 个 query 自注意力</text><text x="1090" y="586" class="small">交叉注意力读取 PLAN、FPN、Mₖ</text><text x="1090" y="612" class="small">交叉注意力读取 Cₖ/Rₖ 残差特征</text><text x="1090" y="640" class="tiny">不只依赖递推状态：PLAN 与原图始终可访问</text><text x="1090" y="681" class="small">输出 Zₖ：B×64×512</text><text x="1090" y="711" class="tiny">同时供参数头、排序头和状态写回</text>
+
+  <rect x="1390" y="495" width="205" height="105" class="node token"/>
+  <text x="1493" y="527" class="label">LineParamHead</text><text x="1493" y="554" class="small">B×64×5</text><text x="1493" y="578" class="tiny">rho/theta/RGB 合法映射</text>
+  <rect x="1390" y="630" width="205" height="115" class="node optional"/>
+  <text x="1493" y="661" class="label">可选 RankHead</text><text x="1493" y="688" class="small">64 个 priority</text><text x="1493" y="711" class="tiny">SoftSort / Gumbel-Sinkhorn</text><text x="1493" y="731" class="tiny">仅优化块内 alpha 顺序</text>
+  <rect x="1660" y="530" width="145" height="170" class="node token"/>
+  <text x="1733" y="562" class="label">本块路线</text><text x="1733" y="590" class="small">64×5</text><text x="1733" y="617" class="tiny">按固定槽位</text><text x="1733" y="638" class="tiny">或 RankHead</text><text x="1733" y="659" class="tiny">排序后输出</text><text x="1733" y="680" class="tiny">Lₖ</text>
+
+  <rect x="1390" y="775" width="315" height="75" class="node state"/>
+  <text x="1548" y="806" class="label">状态写回与低分辨率渲染</text><text x="1548" y="832" class="small">Mₖ₊₁, Cₖ₊₁, Rₖ₊₁</text>
+  <path d="M365 650 H465" class="edge"/><path d="M795 550 H895" class="edge"/><path d="M795 687 H895" class="edge"/><path d="M1285 550 H1390" class="edge"/><path d="M1285 680 H1390" class="dash"/><path d="M1595 548 H1660" class="edge"/><path d="M1595 687 H1660" class="dash"/><path d="M1285 718 C1320 790 1360 808 1390 808" class="edge"/><path d="M1705 812 C1810 812 1825 795 1818 755 C1790 826 420 842 225 785" class="edge"/>
+  <path d="M1665 305 C1665 410 1090 410 1090 495" class="thin"/><text x="1380" y="420" class="tiny">PLAN、FPN 与条件 token 输入每一个 RouteBlock</text>
+
+  <rect x="50" y="920" width="1800" height="390" class="frame"/>
+  <text x="78" y="952" class="section">C. 自监督训练、内存控制与严格推理：训练期可回传，推理期只做全速前向与严格渲染</text>
+  <rect x="90" y="1000" width="300" height="120" class="node token"/>
+  <text x="240" y="1033" class="label">按 k 拼接全部路线</text><text x="240" y="1061" class="small">L₀, L₁, …, Lₖ → B×N×5</text><text x="240" y="1085" class="tiny">严格全局顺序：块间由 k，块内由槽位/排序头</text>
+  <rect x="475" y="995" width="300" height="135" class="node train"/>
+  <text x="625" y="1028" class="label">训练：SoftLineRenderer</text><text x="625" y="1056" class="small">自定义 CUDA autograd</text><text x="625" y="1080" class="tiny">软距离场；固定 w / alpha</text><text x="625" y="1102" class="tiny">顺序 alpha 合成，输出重建图</text>
+  <rect x="865" y="995" width="330" height="135" class="node train"/>
+  <text x="1030" y="1028" class="label">自监督损失</text><text x="1030" y="1056" class="small">多尺度像素 + 边缘 + 感知</text><text x="1030" y="1080" class="tiny">近白 / 近切线 / 重复线正则</text><text x="1030" y="1102" class="tiny">可选软排序的排序/稳定性损失</text>
+  <rect x="1285" y="995" width="470" height="135" class="node infer"/>
+  <text x="1520" y="1028" class="label">推理：严格导出链路</text><text x="1520" y="1056" class="small">无梯度，模型常驻 GPU，仅前向推理</text><text x="1520" y="1080" class="tiny">JSON：N×5 → HardLineRenderer（当前严格 CUDA 数学）</text><text x="1520" y="1102" class="tiny">最终 PNG；按 JSON 独立复放，FFmpeg 生成 MP4</text>
+  <path d="M1733 700 C1733 910 240 900 240 1000" class="edge"/><path d="M390 1060 H475" class="edge"/><path d="M775 1060 H865" class="edge"/><path d="M390 1092 C760 1180 1110 1180 1285 1092" class="edge"/>
+
+  <rect x="90" y="1175" width="480" height="95" class="note"/>
+  <text x="330" y="1205" class="label">主训练：截断 BPTT</text><text x="330" y="1232" class="small">窗口 8–16 个 RouteBlock；边界 detach Sₖ</text><text x="330" y="1255" class="tiny">减少 313 块完整 BPTT 的显存与反向传播成本</text>
+  <rect x="635" y="1175" width="480" height="95" class="note"/>
+  <text x="875" y="1205" class="label">周期性长链校正</text><text x="875" y="1232" class="small">低分辨率或较短 N 上做更长窗口/完整 BPTT</text><text x="875" y="1255" class="tiny">防止网络只对短期路线负责</text>
+  <rect x="1180" y="1175" width="575" height="95" class="note"/>
+  <text x="1468" y="1205" class="label">数值与显存策略</text><text x="1468" y="1232" class="small">每块梯度检查点；网络 BF16；优化器可 CPU 卸载</text><text x="1468" y="1255" class="tiny">soft/hard alpha 累积、残差和损失规约始终 FP32</text>
+  <path d="M1030 1130 C1030 1160 625 1160 625 1130" class="back"/><path d="M1030 1130 C1030 1180 1090 1190 1090 1175" class="back"/>
+  <text x="812" y="1162" class="tiny" fill="#bd2f57">梯度跨当前 TBPTT 窗口反传到 RouteBlock、状态写回、PLAN 和图像编码器</text>
+</svg>

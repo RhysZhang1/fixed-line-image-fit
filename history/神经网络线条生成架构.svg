@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="1250" viewBox="0 0 1800 1250" role="img" aria-labelledby="title desc">
+  <title id="title">固定参数全画布线条生成网络：可执行架构</title>
+  <desc id="desc">输入图像和固定绘制条件通过 CNN、Transformer 与路线状态递推模块生成有序的五参数线条，训练时经过可微软线条渲染器，推理时经过严格 CUDA 渲染器。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L11,5.5 L0,11 z" fill="#48566a"/>
+    </marker>
+    <marker id="gradArrow" markerWidth="11" markerHeight="11" refX="10" refY="5.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L11,5.5 L0,11 z" fill="#bf3b61"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font: 700 31px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #172033; }
+      .subtitle { font: 400 16px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #60708a; }
+      .section { font: 700 17px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #334155; letter-spacing: 1px; }
+      .node { stroke-width: 2; rx: 15; ry: 15; }
+      .input { fill: #e0f2fe; stroke: #0e7490; }
+      .feature { fill: #ede9fe; stroke: #6d28d9; }
+      .plan { fill: #fff7d6; stroke: #b7791f; }
+      .decoder { fill: #e5f6eb; stroke: #16803c; }
+      .token { fill: #ffe6ee; stroke: #be3458; }
+      .train { fill: #f1e8ff; stroke: #7c3aed; }
+      .infer { fill: #e7f5ff; stroke: #2563eb; }
+      .label { font: 700 17px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #172033; text-anchor: middle; }
+      .small { font: 400 14px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #3d4b61; text-anchor: middle; }
+      .tiny { font: 400 12px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif; fill: #4b5a70; text-anchor: middle; }
+      .edge { fill: none; stroke: #48566a; stroke-width: 2.5; marker-end: url(#arrow); }
+      .thin { fill: none; stroke: #64748b; stroke-width: 2; marker-end: url(#arrow); }
+      .feedback { fill: none; stroke: #bf3b61; stroke-width: 2.5; stroke-dasharray: 8 6; marker-end: url(#gradArrow); }
+      .frame { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 20; ry: 20; }
+      .note { fill: #fffdf3; stroke: #d5b45a; stroke-width: 1.5; rx: 12; ry: 12; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1800" height="1250"/>
+  <text x="70" y="58" class="title">固定参数全画布线条生成网络（可执行 V1）</text>
+  <text x="70" y="86" class="subtitle">一次输入参考图与指定绘制条件，输出严格有序的 N × (rho, theta, R, G, B)；训练和推理使用不同职责的渲染器。</text>
+
+  <rect x="55" y="120" width="1690" height="310" class="frame"/>
+  <text x="85" y="151" class="section">A. 图像理解与全局路线计划（一次前向）</text>
+
+  <rect x="90" y="190" width="220" height="125" class="node input"/>
+  <text x="200" y="222" class="label">参考图 + 坐标图</text>
+  <text x="200" y="251" class="small">RGB: B×3×H×W</text>
+  <text x="200" y="275" class="small">x/y: B×2×H×W</text>
+  <text x="200" y="299" class="tiny">拼接后：B×5×H×W</text>
+
+  <rect x="90" y="335" width="220" height="67" class="node input"/>
+  <text x="200" y="362" class="label">固定绘制条件</text>
+  <text x="200" y="386" class="small">w, alpha, N, 背景 RGB</text>
+
+  <rect x="390" y="180" width="280" height="150" class="node feature"/>
+  <text x="530" y="212" class="label">ConvNeXtFPN</text>
+  <text x="530" y="241" class="small">局部颜色、边缘、位置</text>
+  <text x="530" y="266" class="tiny">F4: B×128×H/4×W/4</text>
+  <text x="530" y="287" class="tiny">F8/F16/F32: 256/384/512 通道</text>
+  <text x="530" y="309" class="tiny">F16 投影为 512 维 token</text>
+
+  <rect x="390" y="350" width="280" height="52" class="node feature"/>
+  <text x="530" y="382" class="label">Condition MLP：B×6 → B×1×512</text>
+
+  <rect x="750" y="180" width="270" height="150" class="node feature"/>
+  <text x="885" y="212" class="label">Image Transformer Encoder</text>
+  <text x="885" y="241" class="small">12 层 · d=512 · 8 heads</text>
+  <text x="885" y="266" class="tiny">F16 token + 条件 token</text>
+  <text x="885" y="289" class="tiny">图像记忆：B×(H/16·W/16)×512</text>
+
+  <rect x="1110" y="180" width="290" height="150" class="node plan"/>
+  <text x="1255" y="212" class="label">LatentRoutePlanner</text>
+  <text x="1255" y="241" class="small">256 个可学习 latent query</text>
+  <text x="1255" y="266" class="tiny">对图像记忆做交叉注意力</text>
+  <text x="1255" y="289" class="tiny">PLAN：B×256×512</text>
+
+  <rect x="1480" y="190" width="215" height="125" class="node plan"/>
+  <text x="1588" y="222" class="label">全局路线计划</text>
+  <text x="1588" y="251" class="small">对象与色块分工</text>
+  <text x="1588" y="275" class="small">顺序先验</text>
+  <text x="1588" y="299" class="tiny">不是最终线条参数</text>
+
+  <path d="M310 252 H390" class="edge"/>
+  <path d="M310 368 H390" class="edge"/>
+  <path d="M670 255 H750" class="edge"/>
+  <path d="M670 376 C720 376 710 310 750 310" class="thin"/>
+  <path d="M1020 255 H1110" class="edge"/>
+  <path d="M670 290 C920 290 945 350 1110 305" class="thin"/>
+  <path d="M1400 255 H1480" class="edge"/>
+
+  <rect x="55" y="465" width="1690" height="338" class="frame"/>
+  <text x="85" y="496" class="section">B. RouteBlock：64 根一组的有序路线解码（递推 ceil(N / 64) 次）</text>
+
+  <rect x="95" y="550" width="240" height="120" class="node plan"/>
+  <text x="215" y="581" class="label">输入到第 k 块</text>
+  <text x="215" y="610" class="small">块序号 / 阶段编码</text>
+  <text x="215" y="635" class="small">64 个固定顺序槽位 query</text>
+  <text x="215" y="658" class="tiny">第 64k+j 根线的身份</text>
+
+  <rect x="95" y="700" width="240" height="62" class="node plan"/>
+  <text x="215" y="728" class="label">路线状态 Sₖ</text>
+  <text x="215" y="751" class="small">B×256×512</text>
+
+  <rect x="445" y="545" width="360" height="220" class="node decoder"/>
+  <text x="625" y="579" class="label">ChunkLineDecoder</text>
+  <text x="625" y="609" class="small">6 层 Transformer Decoder</text>
+  <text x="625" y="637" class="tiny">块内 64 根线互相自注意力</text>
+  <text x="625" y="660" class="tiny">交叉注意力：PLAN、FPN 局部特征</text>
+  <text x="625" y="683" class="tiny">条件 token 与当前 Sₖ</text>
+  <text x="625" y="716" class="small">输出：B×64×512</text>
+
+  <rect x="905" y="545" width="270" height="100" class="node token"/>
+  <text x="1040" y="578" class="label">LineParamHead</text>
+  <text x="1040" y="606" class="small">rho = diag · tanh(a)</text>
+  <text x="1040" y="629" class="small">theta = pi · sigmoid(b)</text>
+
+  <rect x="905" y="675" width="270" height="90" class="node token"/>
+  <text x="1040" y="706" class="label">RouteStateUpdate</text>
+  <text x="1040" y="733" class="small">摘要写回 Sₖ → Sₖ₊₁</text>
+  <text x="1040" y="754" class="tiny">让后续块知道已规划路线</text>
+
+  <rect x="1280" y="565" width="370" height="150" class="node token"/>
+  <text x="1465" y="598" class="label">本块 64 根连续线条 token</text>
+  <text x="1465" y="628" class="small">B×64×5</text>
+  <text x="1465" y="653" class="small">(rho, theta, R, G, B)</text>
+  <text x="1465" y="681" class="tiny">RGB = sigmoid(c, d, e)</text>
+
+  <path d="M335 610 H445" class="edge"/>
+  <path d="M335 731 C392 731 390 700 445 690" class="edge"/>
+  <path d="M805 595 H905" class="edge"/>
+  <path d="M805 705 H905" class="edge"/>
+  <path d="M1175 595 H1280" class="edge"/>
+  <path d="M1175 720 C1220 720 1215 748 1190 781 C935 844 350 825 215 762" class="edge"/>
+  <path d="M1588 315 C1588 430 600 410 625 545" class="thin"/>
+  <text x="1160" y="421" class="tiny">PLAN、FPN 局部特征、条件 token 送入每一块</text>
+
+  <rect x="55" y="838" width="1690" height="350" class="frame"/>
+  <text x="85" y="869" class="section">C. 训练闭环与高速推理导出</text>
+
+  <rect x="105" y="930" width="270" height="110" class="node token"/>
+  <text x="240" y="962" class="label">按块号拼接</text>
+  <text x="240" y="991" class="small">有序参数：B×N×5</text>
+  <text x="240" y="1015" class="tiny">N 由本次固定条件决定</text>
+
+  <rect x="465" y="900" width="290" height="150" class="node train"/>
+  <text x="610" y="933" class="label">训练：SoftLineRenderer</text>
+  <text x="610" y="961" class="small">自定义 CUDA autograd</text>
+  <text x="610" y="986" class="tiny">软距离场覆盖率，按 token 顺序</text>
+  <text x="610" y="1009" class="tiny">固定 w / alpha 做 alpha 合成</text>
+  <text x="610" y="1032" class="tiny">输出重建图 B×3×H×W</text>
+
+  <rect x="850" y="900" width="315" height="150" class="node train"/>
+  <text x="1008" y="933" class="label">重建损失与反向传播</text>
+  <text x="1008" y="961" class="small">多尺度像素 + 边缘 + 感知</text>
+  <text x="1008" y="986" class="tiny">近白 / 近切线 / 重复线正则</text>
+  <text x="1008" y="1012" class="tiny">梯度穿过渲染器回到全部模块</text>
+
+  <rect x="1275" y="900" width="350" height="150" class="node infer"/>
+  <text x="1450" y="933" class="label">推理：严格导出链路</text>
+  <text x="1450" y="961" class="small">JSON：N×5 参数，无梯度</text>
+  <text x="1450" y="986" class="tiny">HardLineRenderer：固定规则 CUDA 成图</text>
+  <text x="1450" y="1009" class="tiny">PNG + 按 JSON 独立复放 + FFmpeg MP4</text>
+
+  <path d="M1465 715 C1465 815 240 815 240 930" class="edge"/>
+  <path d="M375 985 H465" class="edge"/>
+  <path d="M755 975 H850" class="edge"/>
+  <path d="M375 1018 C850 1110 1200 1100 1275 1018" class="edge"/>
+  <path d="M1008 1050 C1008 1155 625 1165 625 765" class="feedback"/>
+  <text x="815" y="1150" class="tiny" fill="#bf3b61">训练时：最终误差跨越全部 RouteBlock 反向传播；不是单根贪心信号</text>
+
+  <rect x="111" y="1088" width="495" height="62" class="note"/>
+  <text x="359" y="1114" class="small">训练可用梯度检查点、CPU 卸载与混合精度；</text>
+  <text x="359" y="1137" class="small">推理时模型常驻 GPU，只做前向与严格渲染。</text>
+</svg>
