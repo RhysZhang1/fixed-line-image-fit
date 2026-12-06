@@ -689,6 +689,7 @@ def radon_exact_initializer(
 
     stopper_fn = get_stopper(stopper_spec.name) if stopper_spec is not None else None
     stopper_params = stopper_spec.params if stopper_spec is not None else {}
+    stopper_state: dict = {}
 
     rng = np.random.default_rng(seed)
     t0 = time.perf_counter()
@@ -751,7 +752,18 @@ def radon_exact_initializer(
             psnr = -10.0 * math.log10(max(mse, 1e-12))
             print(f"  [Init:radon_exact] {actual_n}/{N} | PSNR={psnr:.2f} dB | {time.perf_counter() - t0:.2f}s")
 
-        if stopper_fn is not None and stopper_fn(current_n=actual_n, target_n=N, canvas=c4[..., :3], target=target, weight_map=weight_map, **stopper_params):
+        if stopper_fn is not None and stopper_fn(
+            current_n=actual_n,
+            target_n=N,
+            canvas=c4[..., :3],
+            target=target,
+            weight_map=weight_map,
+            width=width,
+            alpha=alpha,
+            state=stopper_state,
+            extra=ctx.extra,
+            **stopper_params,
+        ):
             break
 
     torch.cuda.synchronize()
@@ -809,11 +821,13 @@ def radon_batch_nms_initializer(
     eval_k, _, _, nms_k, subpix_k, recomp_apply_k = _get_init_kernels()
     stopper_fn = get_stopper(stopper_spec.name) if stopper_spec is not None else None
     stopper_params = stopper_spec.params if stopper_spec is not None else {}
+    stopper_state: dict = {}
 
     rng = np.random.default_rng(seed)
     t0 = time.perf_counter()
     step = 0
     next_log = log_every if log_every > 0 else N + 1
+    stopper_state: dict = {}
 
     while step < N:
         if step < 1000:
@@ -906,7 +920,18 @@ def radon_batch_nms_initializer(
             while next_log <= step:
                 next_log += log_every
 
-        if stopper_fn is not None and stopper_fn(current_n=step, target_n=N, canvas=c4[..., :3], target=target, weight_map=weight_map, **stopper_params):
+        if stopper_fn is not None and stopper_fn(
+            current_n=step,
+            target_n=N,
+            canvas=c4[..., :3],
+            target=target,
+            weight_map=weight_map,
+            width=width,
+            alpha=alpha,
+            state=stopper_state,
+            extra=ctx.extra,
+            **stopper_params,
+        ):
             break
 
     torch.cuda.synchronize()

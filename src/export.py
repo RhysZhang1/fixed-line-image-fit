@@ -58,6 +58,38 @@ def compute_ssim(pred_hwc: torch.Tensor, target_hwc: torch.Tensor) -> float:
 
 
 @torch.no_grad()
+def compute_weighted_ssim(
+    pred_hwc: torch.Tensor,
+    target_hwc: torch.Tensor,
+    weight_map: torch.Tensor | None = None,
+) -> float:
+    """Compute Gaussian-window SSIM weighted by normalized weight_map."""
+    if weight_map is None:
+        return compute_ssim(pred_hwc, target_hwc)
+    p = pred_hwc.permute(2, 0, 1).unsqueeze(0)
+    t = target_hwc.permute(2, 0, 1).unsqueeze(0)
+    win = _gaussian_window(11, 1.5, device=p.device, dtype=p.dtype)
+    pad = 5
+    mu1 = F.conv2d(p, win, padding=pad, groups=3)
+    mu2 = F.conv2d(t, win, padding=pad, groups=3)
+    mu1_sq = mu1 * mu1
+    mu2_sq = mu2 * mu2
+    mu1_mu2 = mu1 * mu2
+
+    sigma1_sq = F.conv2d(p * p, win, padding=pad, groups=3) - mu1_sq
+    sigma2_sq = F.conv2d(t * t, win, padding=pad, groups=3) - mu2_sq
+    sigma12 = F.conv2d(p * t, win, padding=pad, groups=3) - mu1_mu2
+
+    C1 = 0.01 ** 2
+    C2 = 0.03 ** 2
+    ssim_map = ((2.0 * mu1_mu2 + C1) * (2.0 * sigma12 + C2)) / (
+        (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
+    )
+    wn = (weight_map / torch.clamp(weight_map.mean(), min=1e-6)).view(1, 1, weight_map.shape[0], weight_map.shape[1])
+    return float((ssim_map.mean(dim=1, keepdim=True) * wn).mean().item())
+
+
+@torch.no_grad()
 def compute_sobel_edge_l1(pred_hwc: torch.Tensor, target_hwc: torch.Tensor) -> float:
     p = pred_hwc.permute(2, 0, 1).unsqueeze(0)
     t = target_hwc.permute(2, 0, 1).unsqueeze(0)
@@ -141,6 +173,7 @@ def evaluate_metrics_with_weight(
     hard_img, metrics = evaluate_hard_metrics(target_hwc, init_canvas, lines, width=width, alpha=alpha)
     if weight_map is None:
         metrics["focus_psnr"] = metrics["psnr"]
+        metrics["focus_ssim"] = metrics["ssim"]
         metrics["focus_l1"] = metrics["l1"]
         metrics["focus_edge_l1"] = metrics["edge_l1"]
         return hard_img, metrics
@@ -169,6 +202,7 @@ def evaluate_metrics_with_weight(
     f_edge_l1 = float((((pgx - tgx).abs() + (pgy - tgy).abs()) * w_nchw).mean().item())
 
     metrics["focus_psnr"] = f_psnr
+    metrics["focus_ssim"] = compute_weighted_ssim(hard_img, target_hwc, weight_map)
     metrics["focus_l1"] = f_l1
     metrics["focus_edge_l1"] = f_edge_l1
     return hard_img, metrics
@@ -192,6 +226,7 @@ def save_lines_json(
     line_width: float,
     alpha: float,
     bg_rgb: tuple[float, float, float],
+    extra_meta: dict | None = None,
 ):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     canon = canonicalize_lines(lines).detach().cpu().tolist()
@@ -202,10 +237,72 @@ def save_lines_json(
         "alpha": float(alpha),
         "bg_rgb": [float(x) for x in bg_rgb],
         "num_lines": len(canon),
-        "lines": [[round(v, 6) for v in row] for row in canon],
+        "lines": [[float(v) for v in row] for row in canon],
     }
+    if extra_meta:
+        payload["meta"] = extra_meta
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f)
+
+
+def render_weight_map_overlay(target_hwc: torch.Tensor, wmap: torch.Tensor) -> torch.Tensor:
+    """Blend normalized weight_map jet heatmap over target image for inspection."""
+    mn = float(wmap.min().item())
+    mx = float(wmap.max().item())
+    v = (wmap - mn) / max(mx - mn, 1e-6)
+    r = torch.clamp(1.5 - (4.0 * v - 3.0).abs(), 0.0, 1.0)
+    g = torch.clamp(1.5 - (4.0 * v - 2.0).abs(), 0.0, 1.0)
+    b = torch.clamp(1.5 - (4.0 * v - 1.0).abs(), 0.0, 1.0)
+    heat = torch.stack([r, g, b], dim=-1)
+    return torch.clamp(0.45 * target_hwc + 0.55 * heat, 0.0, 1.0)
+
+
+def save_run_outputs(
+    out_dir: str,
+    result: dict,
+    target_hwc: torch.Tensor | None = None,
+    include_weight_map: bool = True,
+):
+    """Save result.png, full lines.json (with metadata), and optional weight_map.png. Never renders MP4."""
+    os.makedirs(out_dir, exist_ok=True)
+    final_img = result["final_img"]
+    H, W, _ = final_img.shape
+    recipe = result["recipe"]
+    save_png(os.path.join(out_dir, "result.png"), final_img)
+
+    extra_meta = {
+        "recipe": recipe.name,
+        "weight_map": recipe.weight_map.name,
+        "config_resolver": recipe.config_resolver.name,
+        "initializer": recipe.initializer.name,
+        "stopper": recipe.stopper.name,
+        "metrics": result["final_metrics"],
+        "stage_times": result["stage_times"],
+    }
+    if "resolver_meta" in result and result["resolver_meta"]:
+        extra_meta["resolver_meta"] = result["resolver_meta"]
+
+    save_lines_json(
+        os.path.join(out_dir, "lines.json"),
+        result["lines"],
+        width=W,
+        height=H,
+        line_width=result["width"],
+        alpha=result["alpha"],
+        bg_rgb=recipe.bg_rgb,
+        extra_meta=extra_meta,
+    )
+
+    if include_weight_map and result.get("weight_map") is not None:
+        wmap = result["weight_map"]
+        spread = float((wmap - wmap.mean()).abs().max().item())
+        if spread > 1e-4:
+            if target_hwc is not None:
+                vis = render_weight_map_overlay(target_hwc, wmap)
+            else:
+                v = (wmap - wmap.min()) / max(float((wmap.max() - wmap.min()).item()), 1e-6)
+                vis = v.unsqueeze(-1).expand(H, W, 3)
+            save_png(os.path.join(out_dir, "weight_map.png"), vis)
 
 
 def _get_font(size: int = 16):

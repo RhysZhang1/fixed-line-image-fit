@@ -2,7 +2,7 @@ import time
 import torch
 
 import engine.plugins  # noqa: F401 - register built-in plugins
-from export import evaluate_metrics_with_weight
+from export import evaluate_metrics_with_weight, save_run_outputs
 from renderer import hard_render_lines
 from engine.registry import (
     get_config_resolver,
@@ -19,6 +19,7 @@ def run_recipe(
     recipe: Recipe,
     init_canvas: torch.Tensor | None = None,
     verify_init_canvas: bool = False,
+    out_dir: str | None = None,
 ) -> dict:
     """Execute a 6-slot plugin Recipe on target (H, W, 3) CUDA float32 tensor."""
     assert target.is_cuda and target.dtype == torch.float32
@@ -44,7 +45,12 @@ def run_recipe(
     # 2. ConfigResolver
     t0 = time.perf_counter()
     res_fn = get_config_resolver(recipe.config_resolver.name)
-    width, alpha, num_lines = res_fn(target, weight_map, recipe, **recipe.config_resolver.params)
+    resolved = res_fn(target, weight_map, recipe, **recipe.config_resolver.params)
+    if len(resolved) == 4:
+        width, alpha, num_lines, resolver_meta = resolved
+    else:
+        width, alpha, num_lines = resolved
+        resolver_meta = {}
     stage_times["config_resolver"] = time.perf_counter() - t0
 
     ctx = PipelineContext(
@@ -55,6 +61,7 @@ def run_recipe(
         alpha=alpha,
         num_lines=num_lines,
         stage_times=stage_times,
+        extra=dict(resolver_meta),
     )
 
     # 3. Initializer (+ Stopper)
@@ -89,16 +96,20 @@ def run_recipe(
     )
     stage_times["total"] = time.perf_counter() - t_total0
 
-    return {
+    result = {
         "recipe": recipe,
         "width": width,
         "alpha": alpha,
         "num_lines": int(ctx.lines.shape[0]),
         "lines": ctx.lines,
         "weight_map": weight_map,
+        "resolver_meta": resolver_meta,
         "init_img": init_img,
         "init_metrics": init_metrics,
         "final_img": final_img,
         "final_metrics": final_metrics,
         "stage_times": stage_times,
     }
+    if out_dir is not None:
+        save_run_outputs(out_dir, result, target_hwc=target)
+    return result

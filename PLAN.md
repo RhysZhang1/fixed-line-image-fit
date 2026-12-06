@@ -46,42 +46,41 @@
 
 ## 4. 五阶段开发路线图
 
-### Phase 1：插件化 V2 引擎骨架 + 批量选线加速（当前阶段）
+### Phase 1：插件化 V2 引擎骨架 + 批量选线加速（已完成）
 - 搭建 `src/engine/` 6 槽位插件注册表、运行管线与多配方消融对比工具。
-- 升级 Radon CUDA 内核：
-  1. 原生支持像素权重图 $W(H, W)$（打包进 `target4.w`，零额外带宽）；
-  2. GPU 内完成归约 argmax，彻底去掉逐根同步 `.item()`；
-  3. 实现 Sinogram 局部 NMS 批量选线（`radon_batch_nms`，前段小批量/后段大批量 + 实时重算最优色）与 2 阶段 `11×11` 子像素精搜（`radon_batch_nms_subpixel`）。
-- **验收标准**：`radon_batch_nms` 相对 `radon_exact` 提速 **2.5× 以上**，经 `soft_joint` 精修后画质无明显掉点（PSNR 差距 `<= 0.15 dB`，SSIM 差距 `<= 0.01`）。
+- 升级 Radon CUDA 内核（原生支持像素权重图 `target4.w`、GPU 归约 argmax、Sinogram 局部 NMS 批量选线 `radon_batch_nms`）。
+- **实测结果**：`R2_batch_nms` 相对逐根精确选线提速 **11.36×–11.39×**（`流萤.jpg` `10.60s`，PSNR **19.91 dB** / SSIM **0.5995**；`芙宁娜.jpg` `9.83s`，PSNR **19.31 dB** / SSIM **0.5840**）。
 
-### Phase 2：纯硬切精确颜色求解器 + 死线重投 + 色彩损失
-- `hard_color` Refiner：编写 `hard_color_backward_kernel`，固定几何下按严格硬切规则对 `N` 根线 RGB 做精确线性反传，消除细线上的软硬误差，速度提升 2×+。
-- `dead_line_reseed` Refiner：统计每条线在最终画布上的透射率加权贡献，淘汰最低贡献线并按加权残差重投到序列后段。
-- `oklab_color` Loss：OKLab 亮色分离损失，改善肤色发灰与暗部发脏。
-- **验收标准**：同图消融对照确认各插件对 PSNR / SSIM / EdgeL1 与主观观感的真实净增益。
+### Phase 2：纯硬切精确颜色求解器 + 死线重投 + 色彩损失（已完成）
+- 实现 `hard_color` Refiner（`hard_color_backward_kernel`）、`dead_line_reseed` Refiner 与 `oklab_color` Loss。
+- **实测结果**：`P2_2_reseed`（`soft_joint(180) + dead_line_reseed(0.10) + soft_joint(120) + hard_color(150)`）成为画质/速度冠军：`流萤.jpg` PSNR **20.04 dB** / SSIM **0.6000**（`10.92s`），`芙宁娜.jpg` PSNR **19.46 dB** / SSIM **0.5868**（`10.21s`），`1px` 超细线 PSNR **19.69 dB** / SSIM **0.6030**（`14.32s`）。`oklab_color` 实测略掉指标，不纳入默认配方。
 
-### Phase 3：主体视觉焦点权重图（纯 CV vs 本地视觉大模型）
-- 通过工作区软链接 `models/` 直接复用本地 `/home/rhys/Desktop/other/论文组/零通异检/基础模型`（绝不复制权重）：
-  - `focus_cv`：纯传统算法（四边背景连通性 RBD + 多尺度 Sobel 高频 + 边缘温和衰减）。
-  - `dinov3_focus`：`DINOv3 ViT-L/16 + RoPE + 4 register tokens`（跑 1 次即释放显存）。
-  - `radio_focus`：`C-RADIOv4-SO400M`（SAM + DINO 融合语义边缘）。
-  - `dino_b8_focus`：`DINOv1 ViT-B/8`（`patch=8` 超细网格 `[CLS]` 注意力）。
-  - 可选 `dinov2_perceptual` Loss：`DINOv2 ViT-B/14 reg4` 轻量感知约束。
-- **验收标准**：先输出权重热力图叠原图对照，再跑完整绘线对比全图指标与主体区 `Focus-PSNR / Focus-SSIM`，选出默认主体插件并根治后期描背景问题。
+### Phase 3：主体视觉焦点权重图（已完成）
+- 通过工作区软链接 `models/` 直接复用本地基础模型：实现 `focus_cv`、`dinov3_focus`、`radio_focus`、`dino_b8_focus` 与 `dinov2_perceptual`（跑 1 次即释放显存）。
+- **实测结果**：`dinov3_focus`（`~0.26s`）与 `radio_focus`（`~0.28s`）显著改善主体聚焦效果，共同主体区 `Focus-PSNR` 提升 **+1.06 至 +1.45 dB**（`流萤` `18.69 -> 19.75 dB`，`芙宁娜` `19.37 -> 20.82 dB`，`胡桃` `20.30 -> 21.41 dB`），选定 `dinov3_focus` 作为默认主体权重插件；`dinov2_perceptual` 拖慢速度且降质，不纳入默认配方。
 
-### Phase 4：三模式自动选参 + 主体加权早停
-- `marginal_gain` Stopper：监控主体区加权边际收益，连续低收益自动止步于拐点 $N^*$。
-- `optical_auto` ConfigResolver：支持 `w / alpha / N` 任意独立指定或留空——全留空时结合图像高频复杂度与光学深度守恒，在 `256px` 下快速试探选出最优 `(w*, α*)`，再自动完成全分辨率绘制、早停与精修。
-- **验收标准**：三种参数模式统一跑通，全自动 `512px` 单图总耗时控制在 **~15–25s**。
+### Phase 4：三模式自动选参 + 主体加权早停 + 结构化导出（当前阶段）
+- `marginal_gain` & `auto` Stopper：监控主体加权 `Focus-PSNR` 边际收益，连续低收益自动止步于拐点 $N^*$（仅当用户未锁定 `N` 时生效）。
+- `optical_auto` ConfigResolver：统一支持 4 种参数组合——全锁定、锁定 `(w, α)` + `N=None` 自动早停、锁定 `N` + `256px` 试探选 `(w*, α*)`、全留空 `256px` 代理试探选 `(w*, α*)` + 主体早停。
+- 默认每次运行保存完整线条参数 `lines.json` 与 `result.png`（若有非均匀权重则附带 `weight_map.png`），**默认不生成 `.mp4` 视频**以免拖累绘制流程。
 
-### Phase 5：高分辨率（如 8K `胡桃.png` `7087×4134`）支持与统一 CLI
-- 矢量无损高分导出：工作分辨率优化完后等比缩放 `(rho, width)`，分条带 / 纯前向 `HardLineRenderer` 在 `< 1 GB` 显存内 `1–2s` 导出原生 8K 无锯齿硬切 PNG 与可复放 JSON/MP4。
-- 高分防 OOM 精修：支持随机 Tile / 稀疏网格步长采样反传，保证 `1536px–2048px` 工作分辨率峰值显存 `< 500 MB`。
-- 统一 CLI 入口（`src/cli.py`）支持单图全自动、自定义参数、插件自由组合与消融对比报告。
+### Phase 5 & 后续待办事项（TODO）
+- **Phase 5：高分辨率（如 8K `胡桃.png` `7087×4134`）支持与统一 CLI**：
+  - 工作分辨率优化完后等比缩放 `(rho, width)`，纯前向分条带导出原生 8K 无锯齿硬切 PNG 与完整 `lines.json`。
+  - 统一 CLI 入口（`src/cli.py`）支持单图全自动、自定义参数、插件自由组合与消融对比报告。
+- **后续可选工具 TODO（不接入默认主流程）**：
+  - 离线绘图过程视频生成：提供按需从已导出的 `lines.json` 离线回放生成 `.mp4` 进度视频的独立脚本/CLI 开关（基于 `render_replay_mp4`），仅在用户显式请求时执行。
 
 ---
 
-## 5. 本地资产约定（零冗余复制）
+## 5. 本地资产与 `outputs/` 目录规范（零冗余复制）
 - `example/`：本地测试参考图目录（git 忽略）。
 - `models`：指向 `/home/rhys/Desktop/other/论文组/零通异检/基础模型` 的软链接（git 忽略）。
-- `outputs/`：实验导出图像、JSON 与 MP4 视频目录（git 忽略）。
+- `outputs/`：按阶段/图像/配方分层组织（git 忽略），避免散落根目录：
+  - `outputs/legacy_v1/`：V1 基线实验归档
+  - `outputs/phase1/`、`outputs/phase2/`、`outputs/phase3/`：各阶段对比消融图
+  - `outputs/phase4/<image>/<recipe>/`（后续统一按此单次运行目录规范输出）：
+    - `result.png`：最终纯硬切渲染结果
+    - `lines.json`：完整有序线条参数 `[rho, theta, R, G, B]` 及画布尺寸/线宽/不透明度/指标/耗时元数据
+    - `weight_map.png`：视觉焦点权重热力图（非均匀权重时保存）
+    - `compare.png`：多配方横向消融对比图（置于 `outputs/phase4/<image>/compare.png`）
