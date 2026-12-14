@@ -4,7 +4,9 @@ import sys
 import time
 
 os.environ.setdefault("CUPY_CACHE_DIR", "/tmp/cupy_cache")
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 import numpy as np
 from PIL import Image

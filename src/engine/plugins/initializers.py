@@ -786,9 +786,10 @@ def radon_batch_nms_initializer(
     stopper_spec=None,
     n_theta: int = 128,
     n_rho: int = 256,
-    r_th: int = 5,
-    r_rho: int = 10,
+    r_th: int | None = None,
+    r_rho: int | None = None,
     subpixel: bool = False,
+    auto_grid: bool = False,
     min_pixels: int = 16,
     seed: int = 42,
     log_every: int = 5000,
@@ -803,6 +804,15 @@ def radon_batch_nms_initializer(
     N = ctx.num_lines
     width = ctx.width
     alpha = ctx.alpha
+
+    if auto_grid:
+        g_scale = min(2.0, max(1.0, (max(H, W) / 512.0) * (1.6 / max(width, 0.6)) * 1.5))
+        n_theta = int(round(128 * g_scale / 32.0)) * 32
+        n_rho = int(round(256 * g_scale / 64.0)) * 64
+    if r_th is None:
+        r_th = max(3, int(round(5 * n_theta / 128.0)))
+    if r_rho is None:
+        r_rho = max(5, int(round(10 * n_rho / 256.0)))
 
     t4 = _pack_target4(target, weight_map)
     c4 = _pack_canvas4(init_canvas)
@@ -827,7 +837,6 @@ def radon_batch_nms_initializer(
     t0 = time.perf_counter()
     step = 0
     next_log = log_every if log_every > 0 else N + 1
-    stopper_state: dict = {}
 
     while step < N:
         if step < 1000:
@@ -947,6 +956,16 @@ def radon_batch_nms_subpixel_initializer(ctx: PipelineContext, **kwargs) -> torc
     return radon_batch_nms_initializer(ctx, **kwargs)
 
 
+@register_initializer("radon_fine")
+@torch.no_grad()
+def radon_fine_initializer(ctx: PipelineContext, **kwargs) -> torch.Tensor:
+    """Adaptive fine Sinogram grid + local subpixel peak refinement."""
+    kwargs = dict(kwargs)
+    kwargs.setdefault("auto_grid", True)
+    kwargs.setdefault("subpixel", True)
+    return radon_batch_nms_initializer(ctx, **kwargs)
+
+
 @register_initializer("random")
 @torch.no_grad()
 def random_initializer(ctx: PipelineContext, seed: int = 42, **kwargs) -> torch.Tensor:
@@ -959,3 +978,19 @@ def random_initializer(ctx: PipelineContext, seed: int = 42, **kwargs) -> torch.
     rho = (torch.rand(N, device=dev, dtype=torch.float32) * 2.0 - 1.0) * 0.98 * rho_max
     rgb = torch.rand((N, 3), device=dev, dtype=torch.float32)
     return torch.stack([rho, th, rgb[:, 0], rgb[:, 1], rgb[:, 2]], dim=1)
+
+
+@register_initializer("inherit")
+@torch.no_grad()
+def inherit_initializer(
+    ctx: PipelineContext,
+    lines: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    """Warm-start initializer reusing an existing (N, 5) line tensor (e.g., previous video frame)."""
+    src = lines if lines is not None else ctx.extra.get("inherit_lines")
+    if src is None:
+        raise ValueError("Initializer 'inherit' requires 'lines' param or ctx.extra['inherit_lines'].")
+    if src.ndim != 2 or src.shape[1] != 5:
+        raise ValueError(f"Initializer 'inherit' expected shape (N, 5), got {tuple(src.shape)}")
+    return src.to(device=ctx.target.device, dtype=torch.float32).contiguous().clone()

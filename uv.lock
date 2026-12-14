@@ -174,7 +174,7 @@ wheels = [
 [[package]]
 name = "fixed-line-image-fit"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "cupy-cuda13x" },
     { name = "einops" },

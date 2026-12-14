@@ -5,6 +5,7 @@ import engine.plugins  # noqa: F401 - register built-in plugins
 from export import evaluate_metrics_with_weight, save_run_outputs
 from renderer import hard_render_lines
 from engine.registry import (
+    get_background,
     get_config_resolver,
     get_initializer,
     get_refiner,
@@ -25,14 +26,6 @@ def run_recipe(
     """Execute a 6-slot plugin Recipe on target (H, W, 3) CUDA float32 tensor."""
     assert target.is_cuda and target.dtype == torch.float32
     H, W, _ = target.shape
-    if init_canvas is None:
-        init_canvas = (
-            torch.tensor(recipe.bg_rgb, device=target.device, dtype=torch.float32)
-            .view(1, 1, 3)
-            .expand(H, W, 3)
-            .contiguous()
-        )
-
     t_total0 = time.perf_counter()
     stage_times: dict[str, float] = {}
 
@@ -43,10 +36,33 @@ def run_recipe(
     torch.cuda.synchronize()
     stage_times["weight_map"] = time.perf_counter() - t0
 
-    # 2. ConfigResolver
+    # 2. Background (strictly fixed unless explicitly enabled via recipe.background)
+    t0 = time.perf_counter()
+    if init_canvas is None:
+        bg_fn = get_background(recipe.background.name)
+        resolved_bg_rgb, bg_meta = bg_fn(target, weight_map, recipe, **recipe.background.params)
+        init_canvas = (
+            torch.tensor(resolved_bg_rgb, device=target.device, dtype=torch.float32)
+            .view(1, 1, 3)
+            .expand(H, W, 3)
+            .contiguous()
+        )
+    else:
+        resolved_bg_rgb = tuple(float(x) for x in init_canvas[0, 0].detach().cpu().tolist())
+        bg_meta = {"mode": "custom_tensor", "optimize_bg": False}
+    torch.cuda.synchronize()
+    stage_times["background"] = time.perf_counter() - t0
+
+    # 3. ConfigResolver
     t0 = time.perf_counter()
     res_fn = get_config_resolver(recipe.config_resolver.name)
-    resolved = res_fn(target, weight_map, recipe, **recipe.config_resolver.params)
+    resolved = res_fn(
+        target,
+        weight_map,
+        recipe,
+        bg_rgb_override=resolved_bg_rgb,
+        **recipe.config_resolver.params,
+    )
     if len(resolved) == 4:
         width, alpha, num_lines, resolver_meta = resolved
     else:
@@ -62,7 +78,7 @@ def run_recipe(
         alpha=alpha,
         num_lines=num_lines,
         stage_times=stage_times,
-        extra=dict(resolver_meta),
+        extra={**resolver_meta, **bg_meta},
     )
 
     # 3. Initializer (+ Stopper)
@@ -73,12 +89,12 @@ def run_recipe(
     stage_times["initializer"] = time.perf_counter() - t0
 
     if verify_init_canvas and "init_canvas_out" in ctx.extra:
-        hard_chk = hard_render_lines(init_canvas, ctx.lines, width=width, alpha=alpha)
+        hard_chk = hard_render_lines(ctx.init_canvas, ctx.lines, width=width, alpha=alpha)
         diff = (ctx.extra["init_canvas_out"] - hard_chk).abs().max().item()
         assert diff < 1e-4, f"Initializer canvas mismatch vs HardLineRenderer: {diff}"
 
     init_img, init_metrics = evaluate_metrics_with_weight(
-        target, init_canvas, ctx.lines, width=width, alpha=alpha, weight_map=weight_map
+        target, ctx.init_canvas, ctx.lines, width=width, alpha=alpha, weight_map=weight_map
     )
 
     # 4. Losses + Refiners
@@ -92,8 +108,22 @@ def run_recipe(
         stage_times[f"refiner_{idx}_{ref_spec.name}"] = time.perf_counter() - t_r
     stage_times["refiners_total"] = time.perf_counter() - t0
 
+    if "_monotone_guard" in ctx.extra:
+        guard_loss, guard_lines, guard_canvas = ctx.extra["_monotone_guard"]
+        with torch.no_grad():
+            chk_img = hard_render_lines(ctx.init_canvas, ctx.lines, width=width, alpha=alpha)
+            final_loss = float(loss_fn(chk_img, target, weight_map).item())
+        if guard_loss < final_loss:
+            print(
+                f"  [Pipeline:monotone_guard] Restored pre-reorder checkpoint "
+                f"(HardLoss {final_loss:.4f} -> {guard_loss:.4f})"
+            )
+            ctx.lines = guard_lines
+            ctx.init_canvas = guard_canvas
+
+    final_bg_rgb = tuple(float(x) for x in ctx.init_canvas[0, 0].detach().cpu().tolist())
     final_img, final_metrics = evaluate_metrics_with_weight(
-        target, init_canvas, ctx.lines, width=width, alpha=alpha, weight_map=weight_map
+        target, ctx.init_canvas, ctx.lines, width=width, alpha=alpha, weight_map=weight_map
     )
     stage_times["total"] = time.perf_counter() - t_total0
 
@@ -103,6 +133,8 @@ def run_recipe(
         "alpha": alpha,
         "num_lines": int(ctx.lines.shape[0]),
         "lines": ctx.lines,
+        "bg_rgb": final_bg_rgb,
+        "bg_meta": bg_meta,
         "weight_map": weight_map,
         "resolver_meta": resolver_meta,
         "init_img": init_img,

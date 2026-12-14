@@ -1,4 +1,4 @@
-# Fixed-Line Image Fit (V2 引擎与五阶段演进规划)
+# Fixed-Line Image Fit (V2 引擎与六阶段演进规划)
 
 ## 1. 核心目标与严格绘制规则
 
@@ -29,22 +29,23 @@
 
 ---
 
-## 3. V2 六槽位插件化架构（`src/engine/`）
+## 3. V2 插件化架构（`src/engine/`）
 
-为便于独立开关、替换和定量对比消融实验，将流水线拆分为 6 个正交插件槽位，由 `Recipe` 统一编排：
+为便于独立开关、替换和定量对比消融实验，将流水线拆分为正交插件槽位（含可选 `background` 槽位），由 `Recipe` 统一编排：
 
 | 槽位 | 职责 | 规划插件 |
 |---|---|---|
-| `weight_map` | 生成视觉焦点权重图 $W(H, W)$ | `uniform`、`focus_cv`、`dinov3_focus`、`radio_focus`、`dino_b8_focus`、`custom_mask` |
+| `weight_map` | 生成视觉焦点权重图 $W(H, W)$ | `uniform`、`focus_cv`、`dinov3_focus`、`dinov3_clean_bg`、`radio_focus`、`dino_b8_focus`、`custom_mask` |
+| `background` | 解析初始底色（默认 `fixed` 关闭自适应） | `fixed`、`median`、`adaptive` |
 | `config_resolver` | 补全留空的 `(w, alpha, N)` | `fixed`、`optical_auto` |
-| `initializer` | 生成初始有序线条 | `radon_exact`、`radon_batch_nms`、`radon_batch_nms_subpixel`、`random` |
-| `stopper` | 控制何处自动停止 | `fixed_n`、`marginal_gain` |
+| `initializer` | 生成初始有序线条 | `radon_exact`、`radon_batch_nms`、`radon_batch_nms_subpixel`、`radon_fine`、`inherit`、`random` |
+| `stopper` | 控制何处自动停止 | `fixed_n`、`marginal_gain`、`auto` |
 | `losses` | 精修阶段可组合加权损失 | `charb_mse`、`sobel_edge`、`oklab_color`、`dinov2_perceptual` |
-| `refiners` | 可串联的后段全局精修器 | `none`、`soft_joint`、`hard_color`、`dead_line_reseed` |
+| `refiners` | 可串联的后段全局精修器 | `none`、`soft_joint`、`hard_color`、`dead_line_reseed`、`layer_reorder` |
 
 ---
 
-## 4. 五阶段开发路线图
+## 4. 六阶段开发路线图
 
 ### Phase 1：插件化 V2 引擎骨架 + 批量选线加速（已完成）
 - 搭建 `src/engine/` 6 槽位插件注册表、运行管线与多配方消融对比工具。
@@ -72,15 +73,37 @@
   - `1536px -> 8K`：`N=26,000`，`1536×896` 拟合 `66.82s`（含 `dinov3_focus` 峰值显存 `1364.4 MB`，8 GB 显卡余量充足），8K GPU 渲染 **0.62s**（PNG 保存 `6.73s`），线宽精细度翻倍（`11.07px`）。
 - **统一 CLI 入口（[src/cli.py](src/cli.py)）**：提供 `fit`（支持单图与文件夹批量顺序处理、`--recursive`、`--fail-fast`、`--export-native` / `--export-long-edge`、`--video` 可选生成同目录过程回放视频）、`compare`（同样支持 `--video`）、`export-hires` 与 `list-plugins` 四个子命令。
 
+### Phase 6：代码解耦归档、自适应背景色插件与算法上限消融（已完成）
+- **工程整理与边界修复**：
+  - 抽离几何编解码原语至 `src/engine/geometry.py` 切断 V2 对 V1 的反向依赖；将 `legacy_v1/` 与 Phase 1–6 历史验收脚本统一归档至 `history/`（附 `history/README.md`），在 `pyproject.toml` 注册 `string-fit` 可编辑 CLI 入口。
+  - 将 `src/engine/plugins/weight_maps.py` 中的随机 `torch.pca_lowrank` 替换为确定性 `torch.linalg.svd`（重复调用 `max_abs_diff = 0.00e+00`）。
+  - 补齐 `HardColorRenderFn` 条带分块（`_MAX_HARD_COLOR_BYTES`）、`scale_lines_to_resolution` 非等比线宽告警、批处理 `weight_map_model_cache` 复用，以及 `export.py` 目录/奇数补边边界修复。
+- **可选 `background` 背景色插件模块（`src/engine/plugins/backgrounds.py`，默认 `fixed` 关闭）**：
+  - 默认严格保持纯白底 `(1, 1, 1)`，仅在显式传入 `--auto-bg`、`--background adaptive` 或 `--bg auto` 时启用（主簇加权 K-means + L1 几何中位数兜底 + 精修期有界漂移 `±0.06` 微调）。
+  - **暗调图实测（`芙芙.jpg`，均亮 `0.197`）**：
+    - `N=20,000`：`All-PSNR` **25.78 -> 26.39 dB (+0.61 dB)**、`Subj-PSNR` **24.47 -> 24.68 dB (+0.21 dB)**、`SSIM` **0.7078 -> 0.7260 (+0.0182)**，消除暗背景边缘白雾；
+    - 全自动选参早停：`adaptive` 收敛于 **`N=28,000` (`16.04s`)** vs `fixed_white` **`N=35,008` (`23.85s`)**，节省 **20% 线条数** 与 **33% 耗时**。
+- **确定性严格白底算法消融（`history/phase_benchmarks/run_phase6_bench.py`，`流萤`/`芙宁娜`/`少偶2` 三图均值）**：
+  - **`exact_mse` 留一法死线重投 + 温火精修（已合入默认 `balanced`/`quality` 配方）**：新增 CUDA 内核 `line_exact_utility_kernel`（单线删除误差测试 `max_abs_err = 2.38e-6`）替换启发式 L1 剪枝，并将重投后 `soft_joint` 退火收窄为 `tau=0.09w -> 0.035w`。三图均值：`All-PSNR` **19.81 -> 19.87 dB (+0.07 dB)**、`Subj-PSNR` **20.12 -> 20.17 dB (+0.05 dB)**、`SSIM` **0.5872 -> 0.5884**、`EdgeL1` **0.0914 -> 0.0912**、耗时 **11.03s -> 10.83s**。
+  - **其余可选工程能力（`src/cli.py`，均默认不影响原有行为）**：
+  - `fit --flat`：文件夹批量拟合时可选扁平输出，取消多层编号子目录并丢弃 JSON/权重图/汇总，每个输入图仅在目标文件夹保留一张 `<stem>.png`。
+  - `string-fit pipe`：纯 `stdin -> stdout` 二进制帧流子命令（支持 `ppm`/`raw24`、`--export-native`、`--scene-cut` 切镜检测与帧间 `inherit` 热启动微调、静止帧复用、日志全走 `stderr`），不内置调用 `ffmpeg`，配合外部 `ffmpeg` 管道即可实现流式视频重绘。
+  - **其余可选插件（按消融原则保留为可选插件、不改默认）**：
+    - `dinov3_clean_bg`（+`exact_mse`）：`All-PSNR` **19.91 dB (+0.10 dB)**、`FlatBg-PSNR` **23.81 dB (+0.84 dB)**、`SSIM` **0.5925 (+0.0053)**、`Subj-PSNR` `20.15 dB`（相对 `dinov3_focus + exact_mse` `20.17 dB` 略低 `0.02 dB`，保留为 `--weight-map dinov3_clean_bg` 可选开关）。
+    - `radon_fine`（自适应细网格 + 亚像素）：三图均值 `All-PSNR` `19.80 dB`、耗时 `12.75s`，保留为可选 `--initializer radon_fine`。
+    - `layer_reorder`（Z-order 重排）：实测破坏已协同收敛的颜色抵消，不纳入默认配方（仅作实验插件保留）。
+
 ---
 
-## 5. 本地资产与 `outputs/` 目录规范（零冗余复制）
+## 5. 目录结构与 `outputs/` 规范（零冗余复制）
+- `src/`：纯净 V2 核心源码（`cli.py`、`export.py`、`renderer.py`、`engine/`）。
+- `history/`：早期神经网络探索方案、V1 原型（`legacy_v1/`）与 Phase 1–6 历史验证脚本（`phase_benchmarks/`）。
 - `example/`：本地测试参考图目录（git 忽略）。
-- `models`：指向 `/home/rhys/Desktop/other/论文组/零通异检/基础模型` 的软链接（git 忽略）。
+- `models`：指向本地基础视觉模型目录的软链接（git 忽略）。
 - `outputs/`：按阶段/图像/配方分层组织（git 忽略），避免散落根目录：
   - `outputs/legacy_v1/`：V1 基线实验归档
-  - `outputs/phase1/`、`outputs/phase2/`、`outputs/phase3/`：各阶段对比消融图
-  - `outputs/phase4/<image>/<recipe>/`、`outputs/runs/<image>/<001|002|...>/`、`outputs/batch/<folder>/<001|002|...>/` 与 `outputs/compare/<image>/<001|002|...>/`（默认自动递增编号防止覆盖；显式路径撞车时自动追加 `_001` 后缀，需覆盖时可传 `--overwrite`）：
+  - `outputs/phase1/` ~ `outputs/phase6/`：各阶段对比消融图
+  - `outputs/runs/<image>/<001|002|...>/`、`outputs/batch/<folder>/<001|002|...>/` 与 `outputs/compare/<image>/<001|002|...>/`（默认自动递增编号防止覆盖；显式路径撞车时自动追加 `_001` 后缀，需覆盖时可传 `--overwrite`）：
     - `result.png`：最终纯硬切渲染结果
     - `lines.json`：完整有序线条参数 `[rho, theta, R, G, B]` 及画布尺寸/线宽/不透明度/指标/耗时元数据
     - `weight_map.png`：视觉焦点权重热力图（非均匀权重时保存）

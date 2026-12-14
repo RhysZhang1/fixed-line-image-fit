@@ -17,6 +17,7 @@ class Recipe:
     num_lines: int | None = 20000
     bg_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
     weight_map: PluginSpec = field(default_factory=lambda: PluginSpec("uniform"))
+    background: PluginSpec = field(default_factory=lambda: PluginSpec("fixed"))
     config_resolver: PluginSpec = field(default_factory=lambda: PluginSpec("fixed"))
     initializer: PluginSpec = field(default_factory=lambda: PluginSpec("radon_batch_nms"))
     stopper: PluginSpec = field(default_factory=lambda: PluginSpec("fixed_n"))

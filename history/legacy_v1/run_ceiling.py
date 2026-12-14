@@ -1,6 +1,12 @@
 import os
+import sys
 
 os.environ.setdefault("CUPY_CACHE_DIR", "/tmp/cupy_cache")
+_CUR_DIR = os.path.dirname(os.path.abspath(__file__))
+_SRC_DIR = os.path.abspath(os.path.join(_CUR_DIR, "..", "..", "src"))
+for _p in (_CUR_DIR, _SRC_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import torch
 from export import (

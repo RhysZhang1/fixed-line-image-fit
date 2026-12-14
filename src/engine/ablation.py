@@ -59,7 +59,7 @@ def run_ablation(
                 H,
                 res["width"],
                 res["alpha"],
-                rec.bg_rgb,
+                tuple(float(x) for x in res.get("bg_rgb", rec.bg_rgb)),
             )
 
     make_comparison_grid(out_grid_path, panels, cols=min(4, len(panels)))

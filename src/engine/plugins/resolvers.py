@@ -250,10 +250,11 @@ def optical_auto_resolver(
             )
         n_penalty = n_penalty_coef
 
+    probe_bg_rgb = tuple(float(x) for x in (kwargs.get("bg_rgb_override") or recipe.bg_rgb))
     best, scored = _evaluate_probe_candidates(
         target,
         weight_map,
-        recipe.bg_rgb,
+        probe_bg_rgb,
         candidates,
         probe_long_edge=probe_long_edge,
         n_penalty_coef=n_penalty,

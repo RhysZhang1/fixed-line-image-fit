@@ -161,7 +161,39 @@ def _get_dinov2_model(ckpt_path: str, device: torch.device):
         for p in model.parameters():
             p.requires_grad_(False)
         _DINOV2_CACHE["model"] = model
+    else:
+        model = _DINOV2_CACHE["model"]
+        first_param = next(model.parameters(), None)
+        if first_param is not None and first_param.device != torch.device(device):
+            model.to(device)
     return _DINOV2_CACHE["model"]
+
+
+def offload_dinov2_loss_cache() -> int:
+    """Move cached DINOv2 perceptual loss backbone to CPU and drop cached target features."""
+    moved = 0
+    model = _DINOV2_CACHE.get("model")
+    if model is not None:
+        first_param = next(model.parameters(), None)
+        if first_param is None or first_param.device.type != "cpu":
+            model.to("cpu")
+            moved = 1
+    _DINOV2_CACHE["tgt_feats"] = None
+    _DINOV2_CACHE["tgt_key"] = None
+    return moved
+
+
+def restore_dinov2_loss_cache(device: str | torch.device = "cuda") -> int:
+    """Move cached DINOv2 perceptual loss backbone back to CUDA."""
+    model = _DINOV2_CACHE.get("model")
+    if model is None:
+        return 0
+    target_dev = torch.device(device)
+    first_param = next(model.parameters(), None)
+    if first_param is None or first_param.device != target_dev:
+        model.to(target_dev)
+        return 1
+    return 0
 
 
 @register_loss("dinov2_perceptual")

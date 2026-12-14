@@ -472,7 +472,9 @@ extern "C" __global__ void hard_color_backward_kernel(
     int N,
     int num_chunks,
     float width,
-    float alpha
+    float alpha,
+    int y_offset,
+    int full_H
 ) {
     int tx = threadIdx.x;
     int ty = threadIdx.y;
@@ -482,10 +484,10 @@ extern "C" __global__ void hard_color_backward_kernel(
     bool in_bounds = (ix < W) && (iy < H);
 
     float x = ((float)ix + 0.5f) - 0.5f * (float)W;
-    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float y = ((float)(y_offset + iy) + 0.5f) - 0.5f * (float)full_H;
 
     float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
-    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float cy = ((float)(y_offset + blockIdx.y * 16) + 8.0f) - 0.5f * (float)full_H;
     float hw = 0.5f * width;
     float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
 
@@ -772,10 +774,252 @@ extern "C" __global__ void line_contribution_score_kernel(
         __syncthreads();
     }
 }
+
+extern "C" __global__ void line_exact_utility_kernel(
+    const float* __restrict__ init_canvas,  // (H, W, 3)
+    const float* __restrict__ final_canvas, // (H, W, 3)
+    const float* __restrict__ target,       // (H, W, 3)
+    const float* __restrict__ lines,        // (N, 5)
+    const float* __restrict__ weight_map,   // (H, W)
+    const int* __restrict__ total_hits,     // (H, W)
+    float* __restrict__ scores,             // (N,) zero-initialized
+    int H,
+    int W,
+    int N,
+    float width,
+    float alpha
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int ix = blockIdx.x * 16 + tx;
+    int iy = blockIdx.y * 16 + ty;
+    bool in_bounds = (ix < W) && (iy < H);
+
+    float x = ((float)ix + 0.5f) - 0.5f * (float)W;
+    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
+    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float hw = 0.5f * width;
+    float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
+
+    float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+    float rr = 0.0f, rg = 0.0f, rb = 0.0f;
+    float w_pix = 0.0f;
+    int rem_hits = 0;
+    if (in_bounds) {
+        int pix_idx = iy * W + ix;
+        int pix = pix_idx * 3;
+        cr = init_canvas[pix + 0];
+        cg = init_canvas[pix + 1];
+        cb = init_canvas[pix + 2];
+        rr = final_canvas[pix + 0] - target[pix + 0];
+        rg = final_canvas[pix + 1] - target[pix + 1];
+        rb = final_canvas[pix + 2] - target[pix + 2];
+        w_pix = weight_map[pix_idx];
+        rem_hits = total_hits[pix_idx];
+    }
+
+    __shared__ float s_rho[CHUNK_SIZE];
+    __shared__ float s_cos[CHUNK_SIZE];
+    __shared__ float s_sin[CHUNK_SIZE];
+    __shared__ float s_r[CHUNK_SIZE];
+    __shared__ float s_g[CHUNK_SIZE];
+    __shared__ float s_b[CHUNK_SIZE];
+    __shared__ int s_active[CHUNK_SIZE];
+    __shared__ int s_n_active;
+    __shared__ float s_red1[256];
+
+    float oma = 1.0f - alpha;
+
+    for (int start = 0; start < N; start += CHUNK_SIZE) {
+        int count = N - start;
+        if (count > CHUNK_SIZE) count = CHUNK_SIZE;
+
+        if (tid < count) {
+            int gidx = (start + tid) * 5;
+            float rho = lines[gidx + 0];
+            float th  = lines[gidx + 1];
+            s_rho[tid] = rho;
+            s_cos[tid] = cosf(th);
+            s_sin[tid] = sinf(th);
+            s_r[tid]   = lines[gidx + 2];
+            s_g[tid]   = lines[gidx + 3];
+            s_b[tid]   = lines[gidx + 4];
+        }
+        if (tid == 0) s_n_active = 0;
+        __syncthreads();
+
+        if (tid == 0) {
+            int na = 0;
+            for (int k = 0; k < count; ++k) {
+                float dist_c = fabsf(cx * s_cos[k] + cy * s_sin[k] - s_rho[k]);
+                if (dist_c <= tile_cull) {
+                    s_active[na++] = k;
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+
+        int na = s_n_active;
+        for (int a_i = 0; a_i < na; ++a_i) {
+            int k = s_active[a_i];
+            float util = 0.0f;
+            if (in_bounds) {
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
+                if (fabsf(s) <= hw) {
+                    rem_hits -= 1;
+                    float T = (rem_hits <= 0) ? 1.0f : powf(oma, (float)rem_hits);
+                    float scale = -T * alpha;
+                    float dr = scale * (s_r[k] - cr);
+                    float dg = scale * (s_g[k] - cg);
+                    float db = scale * (s_b[k] - cb);
+                    util = w_pix * (2.0f * (rr * dr + rg * dg + rb * db) + (dr * dr + dg * dg + db * db));
+                    cr = oma * cr + alpha * s_r[k];
+                    cg = oma * cg + alpha * s_g[k];
+                    cb = oma * cb + alpha * s_b[k];
+                }
+            }
+
+            s_red1[tid] = util;
+            __syncthreads();
+
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_red1[tid] += s_red1[tid + stride];
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                atomicAdd(&scores[start + k], s_red1[0]);
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void line_priority_stats_kernel(
+    const float* __restrict__ target,     // (H, W, 3)
+    const float* __restrict__ lines,      // (N, 5)
+    const float* __restrict__ weight_map, // (H, W)
+    float* __restrict__ out_cnt,          // (N,) zero-initialized
+    float* __restrict__ out_w,            // (N,) zero-initialized
+    float* __restrict__ out_w_err,        // (N,) zero-initialized
+    int H,
+    int W,
+    int N,
+    float width
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+    int ix = blockIdx.x * 16 + tx;
+    int iy = blockIdx.y * 16 + ty;
+    bool in_bounds = (ix < W) && (iy < H);
+
+    float x = ((float)ix + 0.5f) - 0.5f * (float)W;
+    float y = ((float)iy + 0.5f) - 0.5f * (float)H;
+    float cx = ((float)(blockIdx.x * 16) + 8.0f) - 0.5f * (float)W;
+    float cy = ((float)(blockIdx.y * 16) + 8.0f) - 0.5f * (float)H;
+    float hw = 0.5f * width;
+    float tile_cull = 8.0f * 1.414213562f + 0.5f + hw;
+
+    float tr = 0.0f, tg = 0.0f, tb = 0.0f, w_pix = 0.0f;
+    if (in_bounds) {
+        int pix_idx = iy * W + ix;
+        int pix = pix_idx * 3;
+        tr = target[pix + 0];
+        tg = target[pix + 1];
+        tb = target[pix + 2];
+        w_pix = weight_map[pix_idx];
+    }
+
+    __shared__ float s_rho[CHUNK_SIZE];
+    __shared__ float s_cos[CHUNK_SIZE];
+    __shared__ float s_sin[CHUNK_SIZE];
+    __shared__ float s_r[CHUNK_SIZE];
+    __shared__ float s_g[CHUNK_SIZE];
+    __shared__ float s_b[CHUNK_SIZE];
+    __shared__ int s_active[CHUNK_SIZE];
+    __shared__ int s_n_active;
+    __shared__ float s_red[3][256];
+
+    for (int start = 0; start < N; start += CHUNK_SIZE) {
+        int count = N - start;
+        if (count > CHUNK_SIZE) count = CHUNK_SIZE;
+
+        if (tid < count) {
+            int gidx = (start + tid) * 5;
+            float rho = lines[gidx + 0];
+            float th  = lines[gidx + 1];
+            s_rho[tid] = rho;
+            s_cos[tid] = cosf(th);
+            s_sin[tid] = sinf(th);
+            s_r[tid]   = lines[gidx + 2];
+            s_g[tid]   = lines[gidx + 3];
+            s_b[tid]   = lines[gidx + 4];
+        }
+        if (tid == 0) s_n_active = 0;
+        __syncthreads();
+
+        if (tid == 0) {
+            int na = 0;
+            for (int k = 0; k < count; ++k) {
+                float dist_c = fabsf(cx * s_cos[k] + cy * s_sin[k] - s_rho[k]);
+                if (dist_c <= tile_cull) {
+                    s_active[na++] = k;
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+
+        int na = s_n_active;
+        for (int a_i = 0; a_i < na; ++a_i) {
+            int k = s_active[a_i];
+            float c_v = 0.0f, w_v = 0.0f, e_v = 0.0f;
+            if (in_bounds) {
+                float s = __fadd_rn(__fmul_rn(x, s_cos[k]), __fmul_rn(y, s_sin[k])) - s_rho[k];
+                if (fabsf(s) <= hw) {
+                    c_v = 1.0f;
+                    w_v = w_pix;
+                    e_v = w_pix * (fabsf(s_r[k] - tr) + fabsf(s_g[k] - tg) + fabsf(s_b[k] - tb)) * (1.0f / 3.0f);
+                }
+            }
+
+            s_red[0][tid] = c_v;
+            s_red[1][tid] = w_v;
+            s_red[2][tid] = e_v;
+            __syncthreads();
+
+            for (int stride = 128; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_red[0][tid] += s_red[0][tid + stride];
+                    s_red[1][tid] += s_red[1][tid + stride];
+                    s_red[2][tid] += s_red[2][tid + stride];
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                int oidx = start + k;
+                atomicAdd(&out_cnt[oidx], s_red[0][0]);
+                atomicAdd(&out_w[oidx], s_red[1][0]);
+                atomicAdd(&out_w_err[oidx], s_red[2][0]);
+            }
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+}
 """
 
 _CHUNK_SIZE = 256
 _MAX_CKPT_BYTES = 256 * 1024 * 1024
+_MAX_HARD_COLOR_BYTES = 128 * 1024 * 1024
 _MOD = None
 _HARD_MOD = None
 
@@ -788,6 +1032,8 @@ def _get_kernels():
         _HARD_MOD.get_function("hard_color_backward_kernel")
         _HARD_MOD.get_function("count_hard_hits_kernel")
         _HARD_MOD.get_function("line_contribution_score_kernel")
+        _HARD_MOD.get_function("line_exact_utility_kernel")
+        _HARD_MOD.get_function("line_priority_stats_kernel")
         _MOD = cp.RawModule(code=_CUDA_SRC, options=("--use_fast_math",))
         _MOD.get_function("soft_render_forward_kernel")
         _MOD.get_function("soft_render_backward_kernel")
@@ -804,6 +1050,14 @@ def _get_hard_extra_kernels():
         _HARD_MOD.get_function("hard_color_backward_kernel"),
         _HARD_MOD.get_function("count_hard_hits_kernel"),
         _HARD_MOD.get_function("line_contribution_score_kernel"),
+    )
+
+
+def _get_phase6_kernels():
+    _get_kernels()
+    return (
+        _HARD_MOD.get_function("line_exact_utility_kernel"),
+        _HARD_MOD.get_function("line_priority_stats_kernel"),
     )
 
 
@@ -921,10 +1175,16 @@ def scale_lines_to_resolution(
     dst_w: int,
     dst_h: int,
     src_line_width: float,
+    warn_anisotropic: bool = True,
 ) -> tuple[torch.Tensor, float]:
     """Losslessly affine-transform centered [rho, theta, R, G, B] lines from (src_w, src_h) to (dst_w, dst_h)."""
     s_x = float(dst_w) / float(src_w)
     s_y = float(dst_h) / float(src_h)
+    if warn_anisotropic and abs(s_x / max(s_y, 1e-12) - 1.0) > 0.02:
+        print(
+            f"  [Warn:scale_lines_to_resolution] Non-uniform scaling ({src_w}x{src_h} -> {dst_w}x{dst_h}, "
+            f"s_x={s_x:.4f}, s_y={s_y:.4f}): scalar line_width approximates angle-dependent width via sqrt(s_x*s_y)."
+        )
     dst_line_width = float(src_line_width) * math.sqrt(s_x * s_y)
     if lines.shape[0] == 0:
         return lines.clone(), dst_line_width
@@ -1138,10 +1398,44 @@ class HardColorRenderFn(Function):
             return init_canvas.clone()
 
         lines = torch.cat([geom, rgb], dim=1).contiguous()
-        out = hard_render_lines(init_canvas, lines, width=width, alpha=alpha)
+        canvas_bytes = H * W * 3 * 4
+        striped = canvas_bytes > _MAX_HARD_COLOR_BYTES
+        if not striped:
+            out = hard_render_lines(init_canvas, lines, width=width, alpha=alpha)
+            strip_h = H
+        else:
+            raw_sh = (max(_MAX_HARD_COLOR_BYTES // 2, 1) // max(W * 12, 1)) // 16 * 16
+            strip_h = min(H, max(16, raw_sh))
+            out = torch.empty_like(init_canvas)
+            hard_k, _, _ = _get_kernels()
+            block = (16, 16, 1)
+            for y0 in range(0, H, strip_h):
+                sh = min(strip_h, H - y0)
+                grid = ((W + 15) // 16, (sh + 15) // 16, 1)
+                init_s = init_canvas[y0 : y0 + sh].contiguous()
+                out_s = out[y0 : y0 + sh]
+                with _ext_stream():
+                    hard_k(
+                        grid,
+                        block,
+                        (
+                            _as_cp(init_s),
+                            _as_cp(lines),
+                            _as_cp(out_s),
+                            np.int32(sh),
+                            np.int32(W),
+                            np.int32(N),
+                            np.float32(width),
+                            np.float32(alpha),
+                            np.int32(y0),
+                            np.int32(H),
+                        ),
+                    )
         ctx.save_for_backward(geom)
         ctx.params = (H, W, N, (N + _CHUNK_SIZE - 1) // _CHUNK_SIZE, float(width), float(alpha))
         ctx.N = N
+        ctx.striped = striped
+        ctx.strip_h = strip_h
         return out
 
     @staticmethod
@@ -1157,25 +1451,54 @@ class HardColorRenderFn(Function):
         grad_rgb = torch.zeros((N, 3), device=geom.device, dtype=torch.float32)
 
         hc_bwd_k, _, _ = _get_hard_extra_kernels()
-        grid = ((W + 15) // 16, (H + 15) // 16, 1)
         block = (16, 16, 1)
-        with _ext_stream():
-            hc_bwd_k(
-                grid,
-                block,
-                (
-                    _as_cp(geom),
-                    _as_cp(grad_out),
-                    _as_cp(grad_init),
-                    _as_cp(grad_rgb),
-                    np.int32(H),
-                    np.int32(W),
-                    np.int32(N),
-                    np.int32(num_chunks),
-                    np.float32(width),
-                    np.float32(alpha),
-                ),
-            )
+        if not ctx.striped:
+            grid = ((W + 15) // 16, (H + 15) // 16, 1)
+            with _ext_stream():
+                hc_bwd_k(
+                    grid,
+                    block,
+                    (
+                        _as_cp(geom),
+                        _as_cp(grad_out),
+                        _as_cp(grad_init),
+                        _as_cp(grad_rgb),
+                        np.int32(H),
+                        np.int32(W),
+                        np.int32(N),
+                        np.int32(num_chunks),
+                        np.float32(width),
+                        np.float32(alpha),
+                        np.int32(0),
+                        np.int32(H),
+                    ),
+                )
+        else:
+            strip_h = ctx.strip_h
+            for y0 in range(0, H, strip_h):
+                sh = min(strip_h, H - y0)
+                grid = ((W + 15) // 16, (sh + 15) // 16, 1)
+                gout_s = grad_out[y0 : y0 + sh].contiguous()
+                ginit_s = grad_init[y0 : y0 + sh]
+                with _ext_stream():
+                    hc_bwd_k(
+                        grid,
+                        block,
+                        (
+                            _as_cp(geom),
+                            _as_cp(gout_s),
+                            _as_cp(ginit_s),
+                            _as_cp(grad_rgb),
+                            np.int32(sh),
+                            np.int32(W),
+                            np.int32(N),
+                            np.int32(num_chunks),
+                            np.float32(width),
+                            np.float32(alpha),
+                            np.int32(y0),
+                            np.int32(H),
+                        ),
+                    )
 
         return (
             grad_init if ctx.needs_input_grad[0] else None,
@@ -1251,6 +1574,113 @@ def compute_line_contributions(
             ),
         )
     return scores
+
+
+@torch.no_grad()
+def compute_line_exact_utilities(
+    init_canvas: torch.Tensor,
+    target: torch.Tensor,
+    lines: torch.Tensor,
+    weight_map: torch.Tensor,
+    width: float,
+    alpha: float,
+) -> torch.Tensor:
+    """Compute exact leave-one-out weighted SSE delta upon single-line deletion."""
+    assert init_canvas.is_cuda and target.is_cuda and lines.is_cuda and weight_map.is_cuda
+    init_canvas = init_canvas.contiguous()
+    target = target.contiguous()
+    lines = lines.contiguous()
+    weight_map = weight_map.contiguous()
+    H, W, C = init_canvas.shape
+    N = lines.shape[0]
+    assert C == 3 and target.shape == (H, W, 3) and lines.shape == (N, 5) and weight_map.shape == (H, W)
+    if N == 0:
+        return torch.empty(0, device=lines.device, dtype=torch.float32)
+
+    final_canvas = hard_render_lines(init_canvas, lines, width=width, alpha=alpha)
+    total_hits = torch.empty((H, W), device=lines.device, dtype=torch.int32)
+    scores = torch.zeros(N, device=lines.device, dtype=torch.float32)
+    _, count_k, _ = _get_hard_extra_kernels()
+    util_k, _ = _get_phase6_kernels()
+    grid = ((W + 15) // 16, (H + 15) // 16, 1)
+    block = (16, 16, 1)
+    with _ext_stream():
+        count_k(
+            grid,
+            block,
+            (
+                _as_cp(lines),
+                _as_cp(total_hits),
+                np.int32(H),
+                np.int32(W),
+                np.int32(N),
+                np.float32(width),
+            ),
+        )
+        util_k(
+            grid,
+            block,
+            (
+                _as_cp(init_canvas),
+                _as_cp(final_canvas),
+                _as_cp(target),
+                _as_cp(lines),
+                _as_cp(weight_map),
+                _as_cp(total_hits),
+                _as_cp(scores),
+                np.int32(H),
+                np.int32(W),
+                np.int32(N),
+                np.float32(width),
+                np.float32(alpha),
+            ),
+        )
+    return scores
+
+
+@torch.no_grad()
+def compute_line_priority_stats(
+    target: torch.Tensor,
+    lines: torch.Tensor,
+    weight_map: torch.Tensor,
+    width: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute per-line (hit_count, sum_weight, sum_weighted_l1_err_vs_target)."""
+    assert target.is_cuda and lines.is_cuda and weight_map.is_cuda
+    target = target.contiguous()
+    lines = lines.contiguous()
+    weight_map = weight_map.contiguous()
+    H, W, C = target.shape
+    N = lines.shape[0]
+    assert C == 3 and lines.shape == (N, 5) and weight_map.shape == (H, W)
+    if N == 0:
+        empty = torch.empty(0, device=lines.device, dtype=torch.float32)
+        return empty, empty.clone(), empty.clone()
+
+    out_cnt = torch.zeros(N, device=lines.device, dtype=torch.float32)
+    out_w = torch.zeros(N, device=lines.device, dtype=torch.float32)
+    out_w_err = torch.zeros(N, device=lines.device, dtype=torch.float32)
+    _, prio_k = _get_phase6_kernels()
+    grid = ((W + 15) // 16, (H + 15) // 16, 1)
+    block = (16, 16, 1)
+    with _ext_stream():
+        prio_k(
+            grid,
+            block,
+            (
+                _as_cp(target),
+                _as_cp(lines),
+                _as_cp(weight_map),
+                _as_cp(out_cnt),
+                _as_cp(out_w),
+                _as_cp(out_w_err),
+                np.int32(H),
+                np.int32(W),
+                np.int32(N),
+                np.float32(width),
+            ),
+        )
+    return out_cnt, out_w, out_w_err
 
 
 def _ref_render(init_canvas: torch.Tensor, lines: torch.Tensor, width: float, alpha: float, tau: float | None):
@@ -1406,6 +1836,46 @@ def _run_self_tests():
         assert g_rgb_err < 1e-5
         assert cos_rgb > 0.999999
 
+    # 4b. Striped HardColor forward+backward test
+    global _MAX_HARD_COLOR_BYTES
+    N_hs = 300
+    init_full_hc = torch.rand((H, W, 3), device=device, dtype=torch.float32, requires_grad=True)
+    geom_hs = torch.stack([
+        (torch.rand(N_hs, device=device) - 0.5) * 40.0,
+        torch.rand(N_hs, device=device) * math.pi,
+    ], dim=1)
+    rgb_full_hc = torch.rand((N_hs, 3), device=device, dtype=torch.float32, requires_grad=True)
+    target_hs = torch.rand((H, W, 3), device=device, dtype=torch.float32)
+
+    out_full_hc = hard_render_colors(init_full_hc, geom_hs, rgb_full_hc, width=1.6, alpha=0.08)
+    ((out_full_hc - target_hs) ** 2).mean().backward()
+
+    init_strip_hc = init_full_hc.detach().clone().requires_grad_(True)
+    rgb_strip_hc = rgb_full_hc.detach().clone().requires_grad_(True)
+    old_hc_bytes = _MAX_HARD_COLOR_BYTES
+    try:
+        _MAX_HARD_COLOR_BYTES = 1024
+        out_strip_hc = hard_render_colors(init_strip_hc, geom_hs, rgb_strip_hc, width=1.6, alpha=0.08)
+        ((out_strip_hc - target_hs) ** 2).mean().backward()
+    finally:
+        _MAX_HARD_COLOR_BYTES = old_hc_bytes
+
+    fwd_hs_err = (out_strip_hc - out_full_hc).abs().max().item()
+    g_init_hs_err = (init_strip_hc.grad - init_full_hc.grad).abs().max().item()
+    g_rgb_hs_err = (rgb_strip_hc.grad - rgb_full_hc.grad).abs().max().item()
+    cos_rgb_hs = torch.nn.functional.cosine_similarity(
+        rgb_strip_hc.grad.flatten().unsqueeze(0),
+        rgb_full_hc.grad.flatten().unsqueeze(0),
+    ).item()
+    print(
+        f"[TEST] HardColor striped (N={N_hs}): fwd_err={fwd_hs_err:.2e}, "
+        f"g_init_err={g_init_hs_err:.2e}, g_rgb_err={g_rgb_hs_err:.2e}, cos={cos_rgb_hs:.7f}"
+    )
+    assert fwd_hs_err < 1e-6
+    assert g_init_hs_err < 1e-5
+    assert g_rgb_hs_err < 1e-5
+    assert cos_rgb_hs > 0.999999
+
     # 5. Line contribution score test with non-uniform weight_map
     lines_c = torch.stack([
         (torch.rand(20, device=device) - 0.5) * 40.0,
@@ -1438,6 +1908,20 @@ def _run_self_tests():
     contrib_err = (scores_cu - scores_ref).abs().max().item()
     print(f"[TEST] LineContribution max abs error (N=20): {contrib_err:.2e}")
     assert contrib_err < 1e-4
+
+    # 5b. Exact leave-one-out deletion utility test
+    tgt_u = torch.rand((H, W, 3), device=device, dtype=torch.float32)
+    util_cu = compute_line_exact_utilities(init0, tgt_u, lines_c, wm_c, width=1.6, alpha=0.08)
+    full_u = hard_render_lines(init0, lines_c, width=1.6, alpha=0.08)
+    err_sq_full = ((full_u - tgt_u) ** 2)
+    util_ref = torch.zeros(20, device=device, dtype=torch.float32)
+    for i in range(20):
+        keep = torch.cat([lines_c[:i], lines_c[i + 1 :]], dim=0)
+        del_u = hard_render_lines(init0, keep, width=1.6, alpha=0.08)
+        util_ref[i] = ((((del_u - tgt_u) ** 2) - err_sq_full) * wm_c.unsqueeze(-1)).sum()
+    util_err = (util_cu - util_ref).abs().max().item()
+    print(f"[TEST] LineExactUtility max abs error (N=20): {util_err:.2e}")
+    assert util_err < 1e-4
 
     # 6. Benchmark HardColor fwd+bwd & LineContribution on (512, 350), N=20000
     bg = torch.ones((BH, BW, 3), device=device, dtype=torch.float32)

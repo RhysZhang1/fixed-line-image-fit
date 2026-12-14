@@ -1,3 +1,4 @@
+import contextlib
 import gc
 import os
 import math
@@ -70,6 +71,7 @@ def _compose_weight_map(
     w_max: float = 3.5,
     detail_boost: float = 0.6,
     border_fade: bool = True,
+    flat_floor: float = 0.0,
 ) -> torch.Tensor:
     H, W, _ = target_hwc.shape
     fg = torch.clamp(fg_prob_hw, 0.0, 1.0)
@@ -91,7 +93,16 @@ def _compose_weight_map(
     if (hi - lo) < 1e-6:
         return torch.ones((H, W), device=fg.device, dtype=torch.float32)
     normed = torch.clamp((raw - lo) / (hi - lo), 0.0, 1.0)
-    return (w_min + (w_max - w_min) * normed).contiguous()
+    out_w = w_min + (w_max - w_min) * normed
+
+    if flat_floor > w_min:
+        mean_rgb = torch.stack([_gaussian_blur_2d(target_hwc[..., c], sigma=3.5) for c in range(3)], dim=-1)
+        var_hw = _gaussian_blur_2d(((target_hwc - mean_rgb) ** 2).mean(dim=-1), sigma=3.5)
+        std_hw = torch.sqrt(var_hw + 1e-8)
+        flat_mask = torch.exp(-((std_hw / 0.032) ** 2)) * torch.exp(-((detail / 0.12) ** 2))
+        out_w = torch.maximum(out_w, float(flat_floor) * flat_mask)
+
+    return out_w.contiguous()
 
 
 def _semantic_fg_from_patches(
@@ -115,9 +126,9 @@ def _semantic_fg_from_patches(
     topk_sim = torch.topk(sims, k=k_top, dim=1).values.mean(dim=1)
     fg_border = _robust_norm01((1.0 - topk_sim).view(hp, wp), 0.15, 0.92)
 
-    # 1D PCA leading component oriented by border vs interior
+    # 1D deterministic SVD leading component oriented by border vs interior
     centered = flat - flat.mean(dim=0, keepdim=True)
-    u, _, _ = torch.pca_lowrank(centered, q=1, center=False)
+    u, _, _ = torch.linalg.svd(centered, full_matrices=False)
     pca_map = u[:, 0].view(hp, wp)
     border_mask = torch.zeros((hp, wp), device=feats.device, dtype=torch.bool)
     border_mask[0, :] = True
@@ -158,6 +169,68 @@ def _resize_to_multiple(
     return resized, nh, nw
 
 
+_CACHE_MODELS = False
+_MODEL_CACHE: dict[tuple[str, str, str], object] = {}
+
+
+def clear_weight_map_model_cache():
+    """Release any cached vision backbones held for batch processing."""
+    if not _MODEL_CACHE:
+        return
+    objs = list(_MODEL_CACHE.values())
+    _MODEL_CACHE.clear()
+    for o in objs:
+        del o
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _model_on_device(model) -> torch.device | None:
+    for p in model.parameters():
+        return p.device
+    for b in model.buffers():
+        return b.device
+    return None
+
+
+def _move_cached_models(device: str | torch.device) -> int:
+    if not _MODEL_CACHE:
+        return 0
+    target_dev = torch.device(device)
+    moved = 0
+    for model in _MODEL_CACHE.values():
+        cur_dev = _model_on_device(model)
+        if cur_dev != target_dev and hasattr(model, "to"):
+            model.to(target_dev)
+            moved += 1
+    return moved
+
+
+def offload_weight_map_model_cache() -> int:
+    """Move all cached weight-map models from GPU to CPU RAM."""
+    return _move_cached_models("cpu")
+
+
+def restore_weight_map_model_cache(device: str | torch.device = "cuda") -> int:
+    """Move all cached weight-map models back to the target CUDA device."""
+    return _move_cached_models(device)
+
+
+@contextlib.contextmanager
+def weight_map_model_cache(enabled: bool = True):
+    """Context manager to reuse loaded vision backbones across batch runs and free them on exit."""
+    global _CACHE_MODELS
+    prev = _CACHE_MODELS
+    _CACHE_MODELS = bool(enabled)
+    try:
+        yield
+    finally:
+        _CACHE_MODELS = prev
+        if not prev:
+            clear_weight_map_model_cache()
+
+
 def _free_model(*objs):
     for o in objs:
         del o
@@ -179,6 +252,7 @@ def focus_cv_weight_map(
     w_min: float = 0.25,
     w_max: float = 3.5,
     detail_boost: float = 0.6,
+    flat_floor: float = 0.0,
     **kwargs,
 ) -> torch.Tensor:
     """Pure CV subject saliency: border K-means palette + geodesic connectivity + Sobel detail."""
@@ -253,7 +327,9 @@ def focus_cv_weight_map(
     fg_low = 0.50 * fg_geo + 0.35 * fg_col + 0.15 * center_prior
     fg_up = F.interpolate(fg_low.unsqueeze(0).unsqueeze(0), size=(H, W), mode="bicubic", align_corners=False)[0, 0]
     fg_smooth = _gaussian_blur_2d(torch.clamp(fg_up, 0.0, 1.0), sigma=5.0)
-    return _compose_weight_map(fg_smooth, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost)
+    return _compose_weight_map(
+        fg_smooth, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost, flat_floor=flat_floor
+    )
 
 
 @register_weight_map("dinov3_focus")
@@ -265,6 +341,7 @@ def dinov3_focus_weight_map(
     w_min: float = 0.25,
     w_max: float = 3.5,
     detail_boost: float = 0.6,
+    flat_floor: float = 0.0,
     **kwargs,
 ) -> torch.Tensor:
     """Subject weight map from local DINOv3 ViT-L/16 + RoPE + 4 register tokens."""
@@ -276,16 +353,36 @@ def dinov3_focus_weight_map(
     std = torch.tensor([0.229, 0.224, 0.225], device=x.device).view(1, 3, 1, 1)
     x_norm = ((x - mean) / std).to(torch.bfloat16)
 
-    model = AutoModel.from_pretrained(model_dir, dtype=torch.bfloat16, local_files_only=True).to(target.device).eval()
+    cache_key = ("dinov3_focus", model_dir, str(target.device))
+    model = _MODEL_CACHE.get(cache_key) if _CACHE_MODELS else None
+    if model is None:
+        model = AutoModel.from_pretrained(model_dir, dtype=torch.bfloat16, local_files_only=True).to(target.device).eval()
+        if _CACHE_MODELS:
+            _MODEL_CACHE[cache_key] = model
+    elif _model_on_device(model) != target.device:
+        model.to(target.device)
+
     num_reg = int(getattr(model.config, "num_register_tokens", 4))
     out = model(pixel_values=x_norm)
     patch_tokens = out.last_hidden_state[0, 1 + num_reg :, :]
     hp, wp = nh // 16, nw // 16
     feats_hwd = patch_tokens.view(hp, wp, -1).detach().float()
 
-    _free_model(model, out, x_norm)
+    if _CACHE_MODELS:
+        _free_model(out, x_norm)
+    else:
+        _free_model(model, out, x_norm)
     fg = _semantic_fg_from_patches(feats_hwd, target_hw=(H, W))
-    return _compose_weight_map(fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost)
+    return _compose_weight_map(
+        fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost, flat_floor=flat_floor
+    )
+
+
+@register_weight_map("dinov3_clean_bg")
+@torch.no_grad()
+def dinov3_clean_bg_weight_map(target: torch.Tensor, flat_floor: float = 0.95, **kwargs) -> torch.Tensor:
+    """DINOv3 subject focus + flat background guard to prevent dark line bleeding on clean areas."""
+    return dinov3_focus_weight_map(target, flat_floor=flat_floor, **kwargs)
 
 
 @register_weight_map("radio_focus")
@@ -297,17 +394,25 @@ def radio_focus_weight_map(
     w_min: float = 0.25,
     w_max: float = 3.5,
     detail_boost: float = 0.6,
+    flat_floor: float = 0.0,
     **kwargs,
 ) -> torch.Tensor:
     """Subject weight map from local C-RADIOv4-SO400M (SAM+DINO+CLIP distilled)."""
     from transformers import AutoModel
 
     H, W, _ = target.shape
-    model = (
-        AutoModel.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.bfloat16, local_files_only=True)
-        .to(target.device)
-        .eval()
-    )
+    cache_key = ("radio_focus", model_dir, str(target.device))
+    model = _MODEL_CACHE.get(cache_key) if _CACHE_MODELS else None
+    if model is None:
+        model = (
+            AutoModel.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.bfloat16, local_files_only=True)
+            .to(target.device)
+            .eval()
+        )
+        if _CACHE_MODELS:
+            _MODEL_CACHE[cache_key] = model
+    elif _model_on_device(model) != target.device:
+        model.to(target.device)
     scale = long_edge / max(H, W)
     req_h = max(16, int(round(H * scale)))
     req_w = max(16, int(round(W * scale)))
@@ -330,9 +435,14 @@ def radio_focus_weight_map(
         wp = max(1, spatial.shape[1] // hp)
     feats_hwd = spatial[0].view(hp, wp, -1).detach().float()
 
-    _free_model(model, spatial, x)
+    if _CACHE_MODELS:
+        _free_model(spatial, x)
+    else:
+        _free_model(model, spatial, x)
     fg = _semantic_fg_from_patches(feats_hwd, target_hw=(H, W))
-    return _compose_weight_map(fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost)
+    return _compose_weight_map(
+        fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost, flat_floor=flat_floor
+    )
 
 
 @register_weight_map("dino_b8_focus")
@@ -344,6 +454,7 @@ def dino_b8_focus_weight_map(
     w_min: float = 0.25,
     w_max: float = 3.5,
     detail_boost: float = 0.6,
+    flat_floor: float = 0.0,
     **kwargs,
 ) -> torch.Tensor:
     """Subject weight map from local DINOv1 ViT-B/8 (patch=8 high-res CLS attention + features)."""
@@ -355,10 +466,17 @@ def dino_b8_focus_weight_map(
     std = torch.tensor([0.229, 0.224, 0.225], device=x.device).view(1, 3, 1, 1)
     x_norm = ((x - mean) / std).to(torch.bfloat16)
 
-    model = timm.create_model("vit_base_patch8_224.dino", pretrained=False, dynamic_img_size=True)
-    sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    model.load_state_dict(sd, strict=True)
-    model = model.to(device=target.device, dtype=torch.bfloat16).eval()
+    cache_key = ("dino_b8_focus", ckpt_path, str(target.device))
+    model = _MODEL_CACHE.get(cache_key) if _CACHE_MODELS else None
+    if model is None:
+        model = timm.create_model("vit_base_patch8_224.dino", pretrained=False, dynamic_img_size=True)
+        sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(sd, strict=True)
+        model = model.to(device=target.device, dtype=torch.bfloat16).eval()
+        if _CACHE_MODELS:
+            _MODEL_CACHE[cache_key] = model
+    elif _model_on_device(model) != target.device:
+        model.to(target.device)
 
     qkv_cache = {}
     last_attn = model.blocks[-1].attn
@@ -382,9 +500,14 @@ def dino_b8_focus_weight_map(
 
     feats_hwd = feats[0, 1:, :].view(hp, wp, -1).detach().float()
 
-    _free_model(model, feats, qkv_cache, x_norm)
+    if _CACHE_MODELS:
+        _free_model(feats, qkv_cache, x_norm)
+    else:
+        _free_model(model, feats, qkv_cache, x_norm)
     fg = _semantic_fg_from_patches(feats_hwd, target_hw=(H, W), cls_attn_hw=cls_attn)
-    return _compose_weight_map(fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost)
+    return _compose_weight_map(
+        fg, target, w_min=w_min, w_max=w_max, detail_boost=detail_boost, flat_floor=flat_floor
+    )
 
 
 @register_weight_map("custom_mask")

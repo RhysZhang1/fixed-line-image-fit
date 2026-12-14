@@ -3,6 +3,7 @@ from typing import Callable, TypeVar
 T = TypeVar("T")
 
 WEIGHT_MAPS: dict[str, Callable] = {}
+BACKGROUNDS: dict[str, Callable] = {}
 CONFIG_RESOLVERS: dict[str, Callable] = {}
 INITIALIZERS: dict[str, Callable] = {}
 STOPPERS: dict[str, Callable] = {}
@@ -26,6 +27,7 @@ def _get_from(reg: dict[str, Callable], slot: str, name: str) -> Callable:
 
 
 register_weight_map = _make_decorator(WEIGHT_MAPS)
+register_background = _make_decorator(BACKGROUNDS)
 register_config_resolver = _make_decorator(CONFIG_RESOLVERS)
 register_initializer = _make_decorator(INITIALIZERS)
 register_stopper = _make_decorator(STOPPERS)
@@ -35,6 +37,10 @@ register_refiner = _make_decorator(REFINERS)
 
 def get_weight_map(name: str):
     return _get_from(WEIGHT_MAPS, "weight_map", name)
+
+
+def get_background(name: str):
+    return _get_from(BACKGROUNDS, "background", name)
 
 
 def get_config_resolver(name: str):

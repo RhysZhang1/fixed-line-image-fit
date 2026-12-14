@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFont
 
 from renderer import hard_render_lines, hard_render_lines_striped, scale_lines_to_resolution
-from optimize import canonicalize_lines
+from engine.geometry import canonicalize_lines
 
 
 def load_image_long_edge(path: str, long_edge: int = 512, device: str = "cuda") -> torch.Tensor:
@@ -216,7 +216,9 @@ def tensor_to_pil(img_hwc: torch.Tensor) -> Image.Image:
 
 
 def save_png(path: str, img_hwc: torch.Tensor):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     tensor_to_pil(img_hwc).save(path)
 
 
@@ -230,7 +232,9 @@ def save_lines_json(
     bg_rgb: tuple[float, float, float],
     extra_meta: dict | None = None,
 ):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     canon = canonicalize_lines(lines).detach().cpu().tolist()
     payload = {
         "width": int(width),
@@ -320,15 +324,19 @@ def save_run_outputs(
     extra_meta = {
         "recipe": recipe.name,
         "weight_map": recipe.weight_map.name,
+        "background": recipe.background.name,
         "config_resolver": recipe.config_resolver.name,
         "initializer": recipe.initializer.name,
         "stopper": recipe.stopper.name,
         "metrics": result["final_metrics"],
         "stage_times": result["stage_times"],
     }
+    if result.get("bg_meta") and result["bg_meta"].get("mode") != "fixed":
+        extra_meta["bg_meta"] = result["bg_meta"]
     if "resolver_meta" in result and result["resolver_meta"]:
         extra_meta["resolver_meta"] = result["resolver_meta"]
 
+    bg_rgb_out = tuple(float(x) for x in result.get("bg_rgb", recipe.bg_rgb))
     save_lines_json(
         os.path.join(out_dir, "lines.json"),
         result["lines"],
@@ -336,7 +344,7 @@ def save_run_outputs(
         height=H,
         line_width=result["width"],
         alpha=result["alpha"],
-        bg_rgb=recipe.bg_rgb,
+        bg_rgb=bg_rgb_out,
         extra_meta=extra_meta,
     )
 
@@ -379,7 +387,9 @@ def make_comparison_grid(
     pad: int = 12,
     header_h: int = 44,
 ):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     assert len(panels) > 0
     if cols is None:
         cols = len(panels)
@@ -529,7 +539,9 @@ def export_hires_from_json(
 
 @torch.no_grad()
 def render_replay_mp4(json_path: str, mp4_path: str, num_frames: int = 120, fps: int = 30):
-    os.makedirs(os.path.dirname(mp4_path), exist_ok=True)
+    parent = os.path.dirname(mp4_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     W = int(data["width"])
@@ -543,6 +555,7 @@ def render_replay_mp4(json_path: str, mp4_path: str, num_frames: int = 120, fps:
     # H.264 yuv420p requires even width and height
     W_even = W + (W % 2)
     H_even = H + (H % 2)
+    bg_u8 = np.clip(np.array(bg_rgb, dtype=np.float32) * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
     cmd = [
         "/usr/bin/ffmpeg",
@@ -571,7 +584,8 @@ def render_replay_mp4(json_path: str, mp4_path: str, num_frames: int = 120, fps:
             prev = int(cnt)
         arr = (torch.clamp(cur_canvas, 0.0, 1.0).cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
         if W_even != W or H_even != H:
-            padded = np.full((H_even, W_even, 3), 255, dtype=np.uint8)
+            padded = np.empty((H_even, W_even, 3), dtype=np.uint8)
+            padded[:, :] = bg_u8
             padded[:H, :W] = arr
             arr = padded
         proc.stdin.write(arr.tobytes())
